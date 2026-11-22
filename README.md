@@ -4,14 +4,16 @@ Telegram bot for the climbing league at École Polytechnique. Students can regis
 
 ## Features
 
-- **Coexisting Role-Separated GUI & Slash Commands**:
+- **Clean Message Substitution, Paged Role Menus & Step-by-Step Navigation**:
   - Interactive GUI buttons and slash commands are both active at all times (GUI shown by default on `/start` and `/menu`).
-  - Terminal bot messages (including `/cancel`) include a `📋 Open Menu` button so users can reopen their role menus with one tap.
-  - Role-separated menus:
-    - **👤 Unregistered Menu** (shown to unregistered users: register, browse routes & challenges, leaderboard, role, rules, commands)
-    - **🧗 Climber Menu** (shown to registered climbers, without the Register option)
-    - **🔧 Routesetter Menu** (shown to routesetters and admins)
-    - **🛡️ Admin Menu** (shown to admins)
+  - **Single-Message Substitution**: Clicking inline buttons edits the current bot screen in place (including clicking navigation buttons on confirmation receipts), while slash commands and wizard inputs remove the previous temporary bot prompt to keep chat history clean. Media review cards (videos/photos) are always preserved.
+  - **Paged Role Menus**: Instead of flooding the chat with multiple menu messages, `/start` and `/menu` display a single interactive menu with page tabs for every role view you can access:
+    - **👤 Unregistered Menu** (unregistered users: register, browse routes & challenges, leaderboard, role, rules, commands)
+    - **🧗 Climber Menu** (registered climbers, without the Register option)
+    - **🔧 Routesetter Menu** (routesetters & admins — Page 2 tab)
+    - **🛡️ Admin Menu** (admins — Page 3 tab)
+  - **Step-by-Step Back & Universal Cancel**: Multi-step wizards (`/register`, `/editprofile`, `/addroute`, `/editroute`, `/addchallenge`, `/editchallenge`, `/submit`, `/submitchallenge`, and `/routesetters`) include `⬅️ Back` buttons to revisit previous steps without losing entered progress, and every cancellable prompt provides an inline `Cancel ❌` button alongside `/cancel`.
+  - Terminal bot messages (including `/cancel`) include a `📋 Open Menu` button so users can return to their active menu page with one tap.
 
 - **Unregistered & Climber Flow**:
   - `/register`: Register full name, optional leaderboard username (can be skipped to display full name), and `@polytechnique.edu` email address, with a confirmation summary warning that full name and email cannot be freely modified afterwards.

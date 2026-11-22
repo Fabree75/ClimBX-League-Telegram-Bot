@@ -41,9 +41,12 @@ from common import (
     _is_admin,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _parse_positive_int,
     _post_review_nav_markup,
-    _reply_chunked,
+    _prepare_media_reply,
+    _render_screen,
     _sanitize_single_line,
     _store,
     _with_menu_button,
@@ -89,7 +92,9 @@ async def challenges_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     store = _store(context)
     available = store.list_challenges(active_only=not show_all)
     if not available:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No challenges have been published yet.",
             reply_markup=_menu_button_markup(),
         )
@@ -142,8 +147,9 @@ async def challenges_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lines.append(
         "Tip: Use /challenge <id> for full details & pictures, or /submitchallenge <id> to submit proof."
     )
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_menu_button_markup(),
     )
@@ -190,11 +196,18 @@ def _format_challenge_details_text(
 
 
 async def _send_challenge_details(
-    message: Any, store: LeagueStore, challenge_id: int, user_id: Optional[int]
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Any,
+    store: LeagueStore,
+    challenge_id: int,
+    user_id: Optional[int],
 ) -> None:
     details = store.get_challenge_details(challenge_id, telegram_id=user_id)
     if details is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge #{challenge_id} not found.",
             reply_markup=_menu_button_markup(),
         )
@@ -226,9 +239,10 @@ async def _send_challenge_details(
 
     photos = details["photos"]
     if not photos:
-        await _reply_chunked(message, info_text, reply_markup=markup)
+        await _render_screen(update, context, info_text, reply_markup=markup)
         return
 
+    await _prepare_media_reply(update, context)
     try:
         if len(photos) == 1:
             photo = photos[0]
@@ -255,13 +269,25 @@ async def _send_challenge_details(
                         await message.reply_document(document=item["file_id"])
                     else:
                         await message.reply_photo(photo=item["file_id"])
-        await _reply_chunked(message, info_text, reply_markup=markup)
+        await _render_screen(
+            update,
+            context,
+            info_text,
+            reply_markup=markup,
+            track=True,
+            delete_previous=False,
+            force_new=True,
+        )
     except Exception:
         LOGGER.warning("Failed to send pictures for challenge %s", challenge_id)
-        await _reply_chunked(
-            message,
+        await _render_screen(
+            update,
+            context,
             f"{info_text}\n\n⚠️ Could not load challenge picture(s).",
             reply_markup=markup,
+            track=True,
+            delete_previous=False,
+            force_new=True,
         )
 
 
@@ -273,7 +299,9 @@ async def challenge_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not context.args:
         active_challenges = store.list_challenges(active_only=True)
         if not active_challenges:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "No active challenges have been published yet.",
                 reply_markup=_menu_button_markup(),
             )
@@ -288,7 +316,9 @@ async def challenge_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
             for c in active_challenges[:25]
         ]
         keyboard.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Select a challenge to view its full info & pictures (or use /challenge <id>):",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -296,14 +326,18 @@ async def challenge_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     challenge_id = _parse_positive_int(context.args[0], strip_hash=True)
     if challenge_id is None or len(context.args) > 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /challenge <challenge_id>",
             reply_markup=_menu_button_markup(),
         )
         return
 
     user_id = update.effective_user.id if update.effective_user else None
-    await _send_challenge_details(update.effective_message, store, challenge_id, user_id)
+    await _send_challenge_details(
+        update, context, update.effective_message, store, challenge_id, user_id
+    )
 
 
 async def challenge_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -322,7 +356,9 @@ async def challenge_view_callback(update: Update, context: ContextTypes.DEFAULT_
     await query.answer()
     if query.message:
         user_id = update.effective_user.id if update.effective_user else None
-        await _send_challenge_details(query.message, _store(context), challenge_id, user_id)
+        await _send_challenge_details(
+            update, context, query.message, _store(context), challenge_id, user_id
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -392,16 +428,64 @@ def _addchallenge_photos_keyboard(photo_count: int) -> InlineKeyboardMarkup:
     done_label = "Publish Challenge ✅" if photo_count > 0 else "Skip Pictures & Publish ✅"
     return InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton(done_label, callback_data="addchal:done"),
-                InlineKeyboardButton("Cancel ❌", callback_data="addchal:cancel"),
-            ]
+            [InlineKeyboardButton(done_label, callback_data="addchal:done")],
+            _nav_row(back_cb="addchal:back", cancel_cb="addchal:cancel"),
         ]
     )
 
 
+async def _prompt_addchallenge_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, prefix: str = ""
+) -> int:
+    current = context.user_data.get("addchallenge_name")
+    cur_note = f" (current: '{current}')" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"{prefix}🎯 Creating a new challenge.\nWhat is the challenge name?{cur_note} (or /cancel)",
+        reply_markup=_nav_markup(cancel_cb="addchal:cancel"),
+    )
+    return ADDCHALLENGE_NAME
+
+
+async def _prompt_addchallenge_description(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    name = context.user_data.get("addchallenge_name", "this challenge")
+    current = context.user_data.get("addchallenge_description")
+    cur_note = f"\nCurrent description: {current}" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"🎯 Challenge: {name}{cur_note}\n"
+        "Send a short description/rules for this challenge (optional — tap Skip Description ➡️ or send /skip), or /cancel:",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("Skip Description ➡️", callback_data="addchal:skipdesc")],
+                _nav_row(back_cb="addchal:back", cancel_cb="addchal:cancel"),
+            ]
+        ),
+    )
+    return ADDCHALLENGE_DESCRIPTION
+
+
+async def _prompt_addchallenge_points(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, prefix: str = ""
+) -> int:
+    name = context.user_data.get("addchallenge_name", "this challenge")
+    current = context.user_data.get("addchallenge_points")
+    cur_note = f" (current: {current})" if current is not None else ""
+    await _render_screen(
+        update,
+        context,
+        f"{prefix}How many points is '{name}' worth?{cur_note} (positive integer, or /cancel)",
+        reply_markup=_nav_markup(back_cb="addchal:back", cancel_cb="addchal:cancel"),
+    )
+    return ADDCHALLENGE_POINTS
+
+
 async def _start_interactive_addchallenge(
-    message: Any,
+    update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     initial_photo: Optional[tuple[str, str]],
 ) -> int:
@@ -409,10 +493,7 @@ async def _start_interactive_addchallenge(
     photos = [initial_photo] if initial_photo is not None else []
     context.user_data["addchallenge_photos"] = photos
     prefix = "📸 Initial picture saved.\n\n" if photos else ""
-    await message.reply_text(
-        f"{prefix}🎯 Creating a new challenge.\nWhat is the challenge name? (or /cancel)"
-    )
-    return ADDCHALLENGE_NAME
+    return await _prompt_addchallenge_name(update, context, prefix=prefix)
 
 
 async def add_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -420,7 +501,9 @@ async def add_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not update.effective_message:
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
@@ -428,12 +511,12 @@ async def add_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     raw_args = " ".join(context.args) if context.args else ""
     if not raw_args:
-        return await _start_interactive_addchallenge(update.effective_message, context, None)
+        return await _start_interactive_addchallenge(update, context, None)
 
     parsed = _parse_addchallenge_args(raw_args)
     if parsed is None:
-        await update.effective_message.reply_text(
-            _ADDCHALLENGE_USAGE, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, _ADDCHALLENGE_USAGE, reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
@@ -448,9 +531,12 @@ async def add_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYPE
         target_id=challenge_id,
         details=f"Challenge #{challenge_id} '{name}' ({points} pts)",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_challenge_published_message(challenge_id, points, 0),
         reply_markup=_post_addchallenge_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -468,7 +554,9 @@ async def add_challenge_caption_entry(
         return ConversationHandler.END
 
     if not _can_manage_routes(update, context):
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
@@ -476,7 +564,9 @@ async def add_challenge_caption_entry(
 
     photo_info = _extract_photo_info(message)
     if photo_info is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please attach a valid image/photo.",
             reply_markup=_menu_button_markup(),
         )
@@ -485,12 +575,12 @@ async def add_challenge_caption_entry(
 
     raw_args = parsed_cmd[1].strip()
     if not raw_args:
-        return await _start_interactive_addchallenge(message, context, (media_type, file_id))
+        return await _start_interactive_addchallenge(update, context, (media_type, file_id))
 
     parsed = _parse_addchallenge_args(raw_args)
     if parsed is None:
-        await message.reply_text(
-            _ADDCHALLENGE_USAGE, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, _ADDCHALLENGE_USAGE, reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
@@ -507,11 +597,35 @@ async def add_challenge_caption_entry(
         target_id=challenge_id,
         details=f"Challenge #{challenge_id} '{name}' ({points} pts, 1 photo)",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_challenge_published_message(challenge_id, points, 1),
         reply_markup=_post_addchallenge_markup(),
+        track=False,
     )
     return ConversationHandler.END
+
+
+async def addchallenge_name_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Cancel button in ADDCHALLENGE_NAME."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    if (query.data or "") == "addchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    await query.answer("Invalid action.", show_alert=True)
+    return ADDCHALLENGE_NAME
 
 
 async def addchallenge_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -520,24 +634,15 @@ async def addchallenge_name(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return ConversationHandler.END
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text(
-            "Please enter a valid challenge name, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid challenge name, or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="addchal:cancel"),
         )
         return ADDCHALLENGE_NAME
     context.user_data["addchallenge_name"] = name
-    await update.effective_message.reply_text(
-        f"🎯 Challenge: {name}\n"
-        "Send a short description/rules for this challenge (optional — tap Skip Description ➡️ or send /skip), or /cancel:",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("Skip Description ➡️", callback_data="addchal:skipdesc"),
-                    InlineKeyboardButton("Cancel ❌", callback_data="addchal:cancel"),
-                ]
-            ]
-        ),
-    )
-    return ADDCHALLENGE_DESCRIPTION
+    return await _prompt_addchallenge_description(update, context)
 
 
 async def addchallenge_description_text(
@@ -551,46 +656,62 @@ async def addchallenge_description_text(
         context.user_data["addchallenge_description"] = None
     else:
         context.user_data["addchallenge_description"] = raw
-    name = context.user_data.get("addchallenge_name", "this challenge")
-    await update.effective_message.reply_text(
-        f"How many points is '{name}' worth? (positive integer, or /cancel)"
-    )
-    return ADDCHALLENGE_POINTS
+    return await _prompt_addchallenge_points(update, context)
 
 
 async def addchallenge_description_skip(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Skip challenge description via /skip or inline button."""
-    context.user_data["addchallenge_description"] = None
-    name = context.user_data.get("addchallenge_name", "this challenge")
+    """Handle Skip Description, Back, or Cancel via /skip or inline buttons during ADDCHALLENGE_DESCRIPTION."""
     if update.callback_query:
         query = update.callback_query
         if not _can_manage_routes(update, context):
             await query.answer("Routesetter or admin access required.", show_alert=True)
             return ConversationHandler.END
         data = query.data or ""
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         if data == "addchal:cancel":
             _clear_conversation_data(context)
             await query.answer("Cancelled.")
-            if query.message:
-                await query.message.reply_text(
-                    "Cancelled.", reply_markup=_menu_button_markup()
-                )
-            return ConversationHandler.END
-        await query.answer("Description skipped.")
-        if query.message:
-            await query.message.reply_text(
-                f"Skipped description.\nHow many points is '{name}' worth? (positive integer, or /cancel)"
+            await _render_screen(
+                update, context, "Cancelled.", reply_markup=_menu_button_markup()
             )
-    elif update.effective_message:
-        await update.effective_message.reply_text(
-            f"Skipped description.\nHow many points is '{name}' worth? (positive integer, or /cancel)"
+            return ConversationHandler.END
+        if data == "addchal:back":
+            await query.answer()
+            return await _prompt_addchallenge_name(update, context)
+        context.user_data["addchallenge_description"] = None
+        await query.answer("Description skipped.")
+        return await _prompt_addchallenge_points(
+            update, context, prefix="Skipped description.\n"
         )
+    context.user_data["addchallenge_description"] = None
+    return await _prompt_addchallenge_points(
+        update, context, prefix="Skipped description.\n"
+    )
+
+
+async def addchallenge_points_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel buttons during ADDCHALLENGE_POINTS."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "addchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "addchal:back":
+        await query.answer()
+        return await _prompt_addchallenge_description(update, context)
+    await query.answer("Invalid action.", show_alert=True)
     return ADDCHALLENGE_POINTS
 
 
@@ -600,8 +721,11 @@ async def addchallenge_points(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ConversationHandler.END
     points = _parse_positive_int(update.effective_message.text or "")
     if points is None:
-        await update.effective_message.reply_text(
-            "Please enter a valid positive whole number for points (e.g. 15), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid positive whole number for points (e.g. 15), or /cancel.",
+            reply_markup=_nav_markup(back_cb="addchal:back", cancel_cb="addchal:cancel"),
         )
         return ADDCHALLENGE_POINTS
 
@@ -618,8 +742,8 @@ async def addchallenge_points(update: Update, context: ContextTypes.DEFAULT_TYPE
             "📸 Send one or more pictures for this challenge (optional).\n"
             "When finished, tap Publish Challenge ✅ (or send /done, or /skip for no pictures)."
         )
-    await update.effective_message.reply_text(
-        prompt, reply_markup=_addchallenge_photos_keyboard(photo_count)
+    await _render_screen(
+        update, context, prompt, reply_markup=_addchallenge_photos_keyboard(photo_count)
     )
     return ADDCHALLENGE_PHOTOS
 
@@ -630,17 +754,36 @@ async def addchallenge_receive_photo(
     """Attach an uploaded picture during /addchallenge."""
     if not update.effective_message:
         return ConversationHandler.END
+    photos: list[tuple[str, str]] = context.user_data.setdefault("addchallenge_photos", [])
     photo_info = _extract_photo_info(update.effective_message)
     if photo_info is None:
-        await update.effective_message.reply_text(
-            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
+            reply_markup=_addchallenge_photos_keyboard(len(photos)),
         )
         return ADDCHALLENGE_PHOTOS
     file_id, media_type = photo_info
-    photos: list[tuple[str, str]] = context.user_data.setdefault("addchallenge_photos", [])
     photos.append((media_type, file_id))
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"📸 Picture #{len(photos)} added. Send another picture, or send /done (or tap Publish Challenge ✅) to publish.",
+        reply_markup=_addchallenge_photos_keyboard(len(photos)),
+    )
+    return ADDCHALLENGE_PHOTOS
+
+
+async def addchallenge_photos_non_image(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Prompt for valid challenge picture while keeping Publish/Back/Cancel buttons."""
+    photos = context.user_data.get("addchallenge_photos") or []
+    await _render_screen(
+        update,
+        context,
+        "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
         reply_markup=_addchallenge_photos_keyboard(len(photos)),
     )
     return ADDCHALLENGE_PHOTOS
@@ -656,7 +799,9 @@ async def _finalize_addchallenge(
     _clear_conversation_data(context)
 
     if not name or points is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Challenge creation session expired. Please run /addchallenge again.",
             reply_markup=_menu_button_markup(),
         )
@@ -674,9 +819,12 @@ async def _finalize_addchallenge(
         target_id=challenge_id,
         details=f"Challenge #{challenge_id} '{name}' ({pts_int} pts, {len(photos)} photos)",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_challenge_published_message(challenge_id, pts_int, len(photos)),
         reply_markup=_post_addchallenge_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -699,16 +847,16 @@ async def addchallenge_photos_callback(
         await query.answer("Routesetter or admin access required.", show_alert=True)
         return ConversationHandler.END
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     if data == "addchal:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        if query.message:
-            await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
+    if data == "addchal:back":
+        await query.answer()
+        return await _prompt_addchallenge_points(update, context)
     if data == "addchal:done":
         await query.answer("Publishing challenge...")
         if query.message:
@@ -762,37 +910,55 @@ def _editchallenge_menu_keyboard(
         rows.append(
             [InlineKeyboardButton("🗑️ Delete Challenge", callback_data="editchal:delete")]
         )
-    rows.append([InlineKeyboardButton("✅ Done Editing", callback_data="editchal:done")])
+    rows.append(
+        [
+            InlineKeyboardButton("✅ Done Editing", callback_data="editchal:done"),
+            InlineKeyboardButton("Cancel ❌", callback_data="editchal:cancel"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
 async def _send_editchallenge_menu(
-    message: Any, update: Update, context: ContextTypes.DEFAULT_TYPE, challenge_id: int
+    message: Any,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    challenge_id: int,
+    *,
+    banner: str = "",
 ) -> int:
     challenge = _store(context).get_challenge(challenge_id)
     if challenge is None:
         _clear_conversation_data(context)
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge #{challenge_id} not found.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     context.user_data["editchallenge_id"] = challenge.id
-    await message.reply_text(
-        _format_editchallenge_menu_text(challenge),
+    body = _format_editchallenge_menu_text(challenge)
+    text = f"{banner}\n\n{body}" if banner else body
+    await _render_screen(
+        update,
+        context,
+        text,
         reply_markup=_editchallenge_menu_keyboard(challenge, is_admin=_is_admin(update)),
     )
     return EDITCHALLENGE_MENU
 
 
 async def start_editchallenge_picker(
-    message: Any, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     """Display an inline challenge picker for /editchallenge when no ID is provided."""
     _clear_conversation_data(context)
     all_challenges = _store(context).list_challenges(active_only=False)
     if not all_challenges:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No challenges have been published yet.",
             reply_markup=_menu_button_markup(),
         )
@@ -807,7 +973,9 @@ async def start_editchallenge_picker(
         for c in all_challenges[:25]
     ]
     kb.append([InlineKeyboardButton("Cancel ❌", callback_data="editchal:cancel")])
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         "✏️ Select a challenge to edit (or reply with the challenge ID, or /cancel):",
         reply_markup=InlineKeyboardMarkup(kb),
     )
@@ -819,17 +987,21 @@ async def edit_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYP
     if not update.effective_message:
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
     if not context.args:
-        return await start_editchallenge_picker(update.effective_message, context)
+        return await start_editchallenge_picker(update, context)
 
     if len(context.args) != 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /editchallenge [challenge_id]",
             reply_markup=_menu_button_markup(),
         )
@@ -837,7 +1009,9 @@ async def edit_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYP
 
     challenge_id = _parse_positive_int(context.args[0], strip_hash=True)
     if challenge_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /editchallenge [challenge_id]",
             reply_markup=_menu_button_markup(),
         )
@@ -860,15 +1034,12 @@ async def editchallenge_select_callback(
         return ConversationHandler.END
 
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
     if data == "editchal:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     parts = data.split(":")
@@ -888,20 +1059,51 @@ async def editchallenge_select_text(
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     challenge_id = _parse_positive_int(update.effective_message.text or "", strip_hash=True)
     if challenge_id is None:
-        await update.effective_message.reply_text(
-            "Please reply with a valid numeric challenge ID (e.g. 1), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please reply with a valid numeric challenge ID (e.g. 1), or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="editchal:cancel"),
         )
         return EDITCHALLENGE_SELECT
     return await _send_editchallenge_menu(
         update.effective_message, update, context, challenge_id
     )
+
+
+async def editchallenge_substate_nav_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel buttons from /editchallenge text sub-states."""
+    query = update.callback_query
+    if not query or not query.message:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    challenge_id = int(context.user_data.get("editchallenge_id") or 0)
+    data = query.data or ""
+    if data == "editchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "editchal:back":
+        await query.answer()
+        return await _send_editchallenge_menu(query.message, update, context, challenge_id)
+    await query.answer("Invalid option.", show_alert=True)
+    return EDITCHALLENGE_MENU
 
 
 async def editchallenge_menu_callback(
@@ -926,23 +1128,20 @@ async def editchallenge_menu_callback(
     if data == "editchal:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     if data == "editchal:done":
         _clear_conversation_data(context)
         await query.answer("Finished editing.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"✅ Finished editing Challenge #{challenge.id} ('{challenge.name}').",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
         return ConversationHandler.END
 
@@ -958,14 +1157,13 @@ async def editchallenge_menu_callback(
             details=f"Challenge #{challenge.id} ('{challenge.name}') {state_str}",
         )
         await query.answer(f"Challenge #{challenge.id} {state_str}.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"Challenge #{challenge.id} ('{challenge.name}') has been {state_str}."
+        return await _send_editchallenge_menu(
+            query.message,
+            update,
+            context,
+            challenge.id,
+            banner=f"Challenge #{challenge.id} ('{challenge.name}') has been {state_str}.",
         )
-        return await _send_editchallenge_menu(query.message, update, context, challenge.id)
 
     if data == "editchal:delete":
         if not _is_admin(update):
@@ -975,11 +1173,9 @@ async def editchallenge_menu_callback(
             )
             return EDITCHALLENGE_MENU
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"⚠️ Permanently delete Challenge #{challenge.id} ('{challenge.name}')?\n"
             "This will also remove all submissions and awarded points for this challenge. "
             "Use Deactivate if you want to archive it while keeping past points.",
@@ -990,7 +1186,8 @@ async def editchallenge_menu_callback(
                             "Confirm Delete 🗑️", callback_data="editchal:delete_confirm"
                         ),
                         InlineKeyboardButton("⬅️ Back", callback_data="editchal:delete_back"),
-                    ]
+                    ],
+                    [InlineKeyboardButton("Cancel ❌", callback_data="editchal:cancel")],
                 ]
             ),
         )
@@ -1007,32 +1204,26 @@ async def editchallenge_menu_callback(
             details=f"Cleared {removed} picture(s) from Challenge #{challenge.id}",
         )
         await query.answer("Pictures cleared.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"🗑️ Removed {removed} picture(s) from Challenge #{challenge.id} ('{challenge.name}')."
+        return await _send_editchallenge_menu(
+            query.message,
+            update,
+            context,
+            challenge.id,
+            banner=f"🗑️ Removed {removed} picture(s) from Challenge #{challenge.id} ('{challenge.name}').",
         )
-        return await _send_editchallenge_menu(query.message, update, context, challenge.id)
 
     if data == "editchal:field:name":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"✏️ Send the new name for Challenge #{challenge.id} (current: '{challenge.name}'), or /cancel:"
+        await _render_screen(
+            update,
+            context,
+            f"✏️ Send the new name for Challenge #{challenge.id} (current: '{challenge.name}'), or /cancel:",
+            reply_markup=_nav_markup(back_cb="editchal:back", cancel_cb="editchal:cancel"),
         )
         return EDITCHALLENGE_NAME
 
     if data == "editchal:field:description":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         kb_rows: list[list[InlineKeyboardButton]] = []
         if challenge.description:
             kb_rows.append(
@@ -1042,8 +1233,10 @@ async def editchallenge_menu_callback(
                     )
                 ]
             )
-        kb_rows.append([InlineKeyboardButton("⬅️ Back", callback_data="editchal:back")])
-        await query.message.reply_text(
+        kb_rows.append(_nav_row(back_cb="editchal:back", cancel_cb="editchal:cancel"))
+        await _render_screen(
+            update,
+            context,
             f"📝 Send the new description for Challenge #{challenge.id} ('{challenge.name}') (or 'none' to clear), or /cancel:",
             reply_markup=InlineKeyboardMarkup(kb_rows),
         )
@@ -1051,23 +1244,20 @@ async def editchallenge_menu_callback(
 
     if data == "editchal:field:points":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"🏆 Send the new points for Challenge #{challenge.id} (positive integer, current: {challenge.points}), or /cancel:"
+        await _render_screen(
+            update,
+            context,
+            f"🏆 Send the new points for Challenge #{challenge.id} (positive integer, current: {challenge.points}), or /cancel:",
+            reply_markup=_nav_markup(back_cb="editchal:back", cancel_cb="editchal:cancel"),
         )
         return EDITCHALLENGE_POINTS
 
     if data == "editchal:field:photos":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         context.user_data["editchallenge_photo_count"] = 0
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"📸 Send picture(s) to attach to Challenge #{challenge.id} ('{challenge.name}').\n"
             "Send /done (or tap Done Adding Pictures ✅) when finished, or /cancel.",
             reply_markup=InlineKeyboardMarkup(
@@ -1076,7 +1266,8 @@ async def editchallenge_menu_callback(
                         InlineKeyboardButton(
                             "Done Adding Pictures ✅", callback_data="editchal:photos_done"
                         )
-                    ]
+                    ],
+                    _nav_row(back_cb="editchal:back", cancel_cb="editchal:cancel"),
                 ]
             ),
         )
@@ -1089,7 +1280,7 @@ async def editchallenge_menu_callback(
 async def editchallenge_delete_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Confirm or abort permanent challenge deletion (Admins only)."""
+    """Confirm, go back, or cancel permanent challenge deletion (Admins only)."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -1099,10 +1290,14 @@ async def editchallenge_delete_confirm_callback(
 
     challenge_id = int(context.user_data.get("editchallenge_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
+    if data == "editchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
 
     if data == "editchal:delete_back":
         await query.answer()
@@ -1113,7 +1308,9 @@ async def editchallenge_delete_confirm_callback(
         deleted = _store(context).delete_challenge(challenge_id)
         if deleted is None:
             await query.answer("Challenge not found.", show_alert=True)
-            await query.message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 f"Challenge #{challenge_id} not found.",
                 reply_markup=_menu_button_markup(),
             )
@@ -1127,9 +1324,12 @@ async def editchallenge_delete_confirm_callback(
             details=f"Deleted Challenge #{deleted.id} ('{deleted.name}', {deleted.points} pts)",
         )
         await query.answer("Challenge deleted.")
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"🗑️ Permanently deleted Challenge #{deleted.id} ('{deleted.name}').",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
         return ConversationHandler.END
 
@@ -1143,9 +1343,12 @@ async def editchallenge_done_cmd(update: Update, context: ContextTypes.DEFAULT_T
     _clear_conversation_data(context)
     if update.effective_message:
         label = f"Challenge #{chal.id} ('{chal.name}')" if chal else "challenge"
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"✅ Finished editing {label}.",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
     return ConversationHandler.END
 
@@ -1158,15 +1361,21 @@ async def editchallenge_name_text(
     challenge_id = int(context.user_data.get("editchallenge_id") or 0)
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text(
-            "Please enter a valid non-empty challenge name, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid non-empty challenge name, or /cancel.",
+            reply_markup=_nav_markup(back_cb="editchal:back", cancel_cb="editchal:cancel"),
         )
         return EDITCHALLENGE_NAME
     updated = _store(context).update_challenge(challenge_id, name=name)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Challenge #{challenge_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            f"Challenge #{challenge_id} not found.",
+            reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     _log_action(
@@ -1177,11 +1386,12 @@ async def editchallenge_name_text(
         target_id=challenge_id,
         details=f"Challenge #{challenge_id} renamed to '{updated.name}'",
     )
-    await update.effective_message.reply_text(
-        f"✅ Challenge #{challenge_id} name updated to '{updated.name}'."
-    )
     return await _send_editchallenge_menu(
-        update.effective_message, update, context, challenge_id
+        update.effective_message,
+        update,
+        context,
+        challenge_id,
+        banner=f"✅ Challenge #{challenge_id} name updated to '{updated.name}'.",
     )
 
 
@@ -1196,15 +1406,19 @@ async def editchallenge_description_callback(
         return ConversationHandler.END
     challenge_id = int(context.user_data.get("editchallenge_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    if data == "editchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
     if data == "editchal:back":
         await query.answer()
         return await _send_editchallenge_menu(query.message, update, context, challenge_id)
     if data == "editchal:cleardesc":
         updated = _store(context).update_challenge(challenge_id, description=None)
+        banner = ""
         if updated:
             _log_action(
                 update,
@@ -1214,11 +1428,11 @@ async def editchallenge_description_callback(
                 target_id=challenge_id,
                 details=f"Cleared description for Challenge #{challenge_id}",
             )
-            await query.message.reply_text(
-                f"Challenge #{challenge_id} ('{updated.name}') description cleared."
-            )
+            banner = f"Challenge #{challenge_id} ('{updated.name}') description cleared."
         await query.answer("Description cleared.")
-        return await _send_editchallenge_menu(query.message, update, context, challenge_id)
+        return await _send_editchallenge_menu(
+            query.message, update, context, challenge_id, banner=banner
+        )
     await query.answer("Invalid option.", show_alert=True)
     return EDITCHALLENGE_DESCRIPTION
 
@@ -1234,8 +1448,11 @@ async def editchallenge_description_text(
     updated = _store(context).update_challenge(challenge_id, description=new_desc)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Challenge #{challenge_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            f"Challenge #{challenge_id} not found.",
+            reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     _log_action(
@@ -1251,9 +1468,8 @@ async def editchallenge_description_text(
         if new_desc is None
         else f"✅ Challenge #{challenge_id} ('{updated.name}') description updated."
     )
-    await update.effective_message.reply_text(msg)
     return await _send_editchallenge_menu(
-        update.effective_message, update, context, challenge_id
+        update.effective_message, update, context, challenge_id, banner=msg
     )
 
 
@@ -1265,15 +1481,21 @@ async def editchallenge_points_text(
     challenge_id = int(context.user_data.get("editchallenge_id") or 0)
     pts = _parse_positive_int(update.effective_message.text or "")
     if pts is None:
-        await update.effective_message.reply_text(
-            "Please enter a valid positive whole number for points (e.g. 15), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid positive whole number for points (e.g. 15), or /cancel.",
+            reply_markup=_nav_markup(back_cb="editchal:back", cancel_cb="editchal:cancel"),
         )
         return EDITCHALLENGE_POINTS
     updated = _store(context).update_challenge(challenge_id, points=pts)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Challenge #{challenge_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            f"Challenge #{challenge_id} not found.",
+            reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     _log_action(
@@ -1284,11 +1506,12 @@ async def editchallenge_points_text(
         target_id=challenge_id,
         details=f"Challenge #{challenge_id} ('{updated.name}') points set to {pts}",
     )
-    await update.effective_message.reply_text(
-        f"✅ Challenge #{challenge_id} ('{updated.name}') points set to {pts} pts."
-    )
     return await _send_editchallenge_menu(
-        update.effective_message, update, context, challenge_id
+        update.effective_message,
+        update,
+        context,
+        challenge_id,
+        banner=f"✅ Challenge #{challenge_id} ('{updated.name}') points set to {pts} pts.",
     )
 
 
@@ -1299,15 +1522,30 @@ async def editchallenge_receive_photo(
         return ConversationHandler.END
     challenge_id = context.user_data.get("editchallenge_id")
     if challenge_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Edit session expired. Please run /editchallenge again.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
+    photos_kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Done Adding Pictures ✅", callback_data="editchal:photos_done"
+                )
+            ],
+            _nav_row(back_cb="editchal:back", cancel_cb="editchal:cancel"),
+        ]
+    )
     photo_info = _extract_photo_info(update.effective_message)
     if photo_info is None:
-        await update.effective_message.reply_text(
-            "Please send a picture (photo), or send /done when finished, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please send a picture (photo), or send /done when finished, or /cancel.",
+            reply_markup=photos_kb,
         )
         return EDITCHALLENGE_PHOTOS
     file_id, media_type = photo_info
@@ -1316,17 +1554,11 @@ async def editchallenge_receive_photo(
     added = int(context.user_data.get("editchallenge_photo_count", 0)) + 1
     context.user_data["editchallenge_photo_count"] = added
     total = len(store.get_challenge_photos(int(challenge_id)))
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"📸 Picture added (#{added} in this batch, {total} total). Send more or /done.",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "Done Adding Pictures ✅", callback_data="editchal:photos_done"
-                    )
-                ]
-            ]
-        ),
+        reply_markup=photos_kb,
     )
     return EDITCHALLENGE_PHOTOS
 
@@ -1346,11 +1578,12 @@ async def editchallenge_photos_done(
             details=f"Added {added} picture(s) to Challenge #{challenge_id}",
         )
     if update.effective_message:
-        await update.effective_message.reply_text(
-            f"Finished adding {added} picture(s) to Challenge #{challenge_id}."
-        )
         return await _send_editchallenge_menu(
-            update.effective_message, update, context, challenge_id
+            update.effective_message,
+            update,
+            context,
+            challenge_id,
+            banner=f"Finished adding {added} picture(s) to Challenge #{challenge_id}.",
         )
     return ConversationHandler.END
 
@@ -1365,6 +1598,14 @@ async def editchallenge_photos_callback(
         await query.answer("Routesetter or admin access required.", show_alert=True)
         return ConversationHandler.END
     challenge_id = int(context.user_data.get("editchallenge_id") or 0)
+    data = query.data or ""
+    if data == "editchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
     added = int(context.user_data.pop("editchallenge_photo_count", 0))
     if added > 0:
         _log_action(
@@ -1375,15 +1616,15 @@ async def editchallenge_photos_callback(
             target_id=challenge_id,
             details=f"Added {added} picture(s) to Challenge #{challenge_id}",
         )
-    await query.answer("Done adding pictures.")
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await query.message.reply_text(
+    await query.answer("Done adding pictures." if data == "editchal:photos_done" else "")
+    banner = (
         f"Finished adding {added} picture(s) to Challenge #{challenge_id}."
+        if (data == "editchal:photos_done" or added > 0)
+        else ""
     )
-    return await _send_editchallenge_menu(query.message, update, context, challenge_id)
+    return await _send_editchallenge_menu(
+        query.message, update, context, challenge_id, banner=banner
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1404,37 +1645,45 @@ def _challenge_proof_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("✅ Submit Without Proof", callback_data="subchal:noproof")],
-            [InlineKeyboardButton("Cancel ❌", callback_data="subchal:cancel")],
+            _nav_row(back_cb="subchal:back", cancel_cb="subchal:cancel"),
         ]
     )
 
 
 async def _validate_and_prepare_challenge_submission(
-    message: Any, user_id: int, context: ContextTypes.DEFAULT_TYPE, challenge_id: int
+    update: Update, user_id: int, context: ContextTypes.DEFAULT_TYPE, challenge_id: int
 ) -> int:
     store = _store(context)
     chal = store.get_challenge(challenge_id)
     if chal is None or not chal.active:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "That challenge is not active. Check /challenges.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     status = store.get_student_challenge_status(user_id, challenge_id)
     if status == "approved":
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"You have already completed Challenge '{chal.name}' and received points for it! 🎉",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     if status == "pending":
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"You already have a pending submission for Challenge '{chal.name}'. Please wait for an admin to review it.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     context.user_data["challenge_id"] = chal.id
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _challenge_proof_prompt(chal),
         reply_markup=_challenge_proof_keyboard(),
     )
@@ -1442,11 +1691,14 @@ async def _validate_and_prepare_challenge_submission(
 
 
 async def prompt_open_challenges_for_submit(
-    message: Any, store: LeagueStore, user_id: int
+    update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> int:
     """List open challenges for a registered student and enter SUBMIT_CHALLENGE state."""
+    store = _store(context)
     if not store.is_registered(user_id):
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
@@ -1454,7 +1706,9 @@ async def prompt_open_challenges_for_submit(
 
     active_challenges = store.list_challenges(active_only=True)
     if not active_challenges:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No active challenges are available right now.",
             reply_markup=_menu_button_markup(),
         )
@@ -1465,7 +1719,9 @@ async def prompt_open_challenges_for_submit(
         c for c in active_challenges if statuses.get(c.id) not in {"approved", "pending"}
     ]
     if not open_challenges:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "You have already completed or submitted all active challenges! 🎉",
             reply_markup=_menu_button_markup(),
         )
@@ -1483,8 +1739,10 @@ async def prompt_open_challenges_for_submit(
         ]
         for c in open_challenges[:20]
     ]
-    await _reply_chunked(
-        message,
+    kb.append([InlineKeyboardButton("Cancel ❌", callback_data="subchal:cancel")])
+    await _render_screen(
+        update,
+        context,
         f"Which challenge are you submitting proof for?\n\n{chal_lines}\n\n"
         "Tap a button below or reply with the challenge number (e.g. 1), or /cancel.",
         reply_markup=InlineKeyboardMarkup(kb),
@@ -1502,7 +1760,9 @@ async def submit_challenge_start(
     store = _store(context)
     user_id = update.effective_user.id
     if not store.is_registered(user_id):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
@@ -1510,20 +1770,20 @@ async def submit_challenge_start(
 
     parts = (update.effective_message.text or "").split(maxsplit=1)
     if len(parts) == 1:
-        return await prompt_open_challenges_for_submit(
-            update.effective_message, store, user_id
-        )
+        return await prompt_open_challenges_for_submit(update, context, user_id)
 
     challenge_id = _parse_positive_int(parts[1], strip_hash=True)
     if challenge_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /submitchallenge <challenge_id>",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
     return await _validate_and_prepare_challenge_submission(
-        update.effective_message, user_id, context, challenge_id
+        update, user_id, context, challenge_id
     )
 
 
@@ -1543,36 +1803,42 @@ async def submit_challenge_entry_callback(
     user_id = update.effective_user.id
     if not _store(context).is_registered(user_id):
         await query.answer("Please register first.", show_alert=True)
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     await query.answer()
     return await _validate_and_prepare_challenge_submission(
-        query.message, user_id, context, challenge_id
+        update, user_id, context, challenge_id
     )
 
 
 async def submit_challenge_select_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle inline challenge pick during SUBMIT_CHALLENGE."""
+    """Handle inline challenge pick or cancel during SUBMIT_CHALLENGE."""
     query = update.callback_query
     if not query or not query.message or not update.effective_user:
         return ConversationHandler.END
-    parts = (query.data or "").split(":")
+    data = query.data or ""
+    if data == "subchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    parts = data.split(":")
     challenge_id = _parse_positive_int(parts[2]) if len(parts) == 3 else None
     if challenge_id is None:
         await query.answer("Invalid challenge.", show_alert=True)
         return SUBMIT_CHALLENGE
     await query.answer()
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     return await _validate_and_prepare_challenge_submission(
-        query.message, update.effective_user.id, context, challenge_id
+        update, update.effective_user.id, context, challenge_id
     )
 
 
@@ -1583,12 +1849,15 @@ async def submit_challenge_select_text(
         return ConversationHandler.END
     challenge_id = _parse_positive_int(update.effective_message.text or "", strip_hash=True)
     if challenge_id is None:
-        await update.effective_message.reply_text(
-            "Please reply with a valid numeric challenge ID (e.g. 1), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please reply with a valid numeric challenge ID (e.g. 1), or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="subchal:cancel"),
         )
         return SUBMIT_CHALLENGE
     return await _validate_and_prepare_challenge_submission(
-        update.effective_message, update.effective_user.id, context, challenge_id
+        update, update.effective_user.id, context, challenge_id
     )
 
 
@@ -1774,7 +2043,9 @@ async def _create_and_notify_challenge_submission(
     store = _store(context)
     raw_challenge_id = context.user_data.pop("challenge_id", None)
     if raw_challenge_id is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission session expired. Please run /submitchallenge again.",
             reply_markup=_menu_button_markup(),
         )
@@ -1793,7 +2064,9 @@ async def _create_and_notify_challenge_submission(
             err_msg = "You already have a pending submission for this challenge."
         else:
             err_msg = "Unable to submit: challenge is no longer active."
-        await message.reply_text(err_msg, reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, err_msg, reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     _log_action(
@@ -1813,9 +2086,12 @@ async def _create_and_notify_challenge_submission(
         confirm_text = (
             f"Challenge proof submitted (#{submission_id}). An admin will review your submission."
         )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         confirm_text,
         reply_markup=_menu_button_markup(),
+        track=False,
     )
 
     student_row = store.get_student(update.effective_user.id)
@@ -1860,7 +2136,9 @@ async def receive_challenge_proof(
     message = update.effective_message
     proof_info = _extract_challenge_proof_info(message)
     if not proof_info:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please send a video or photo proving your challenge completion, "
             "tap ✅ Submit Without Proof (or send /skip) if no visual proof is required, or /cancel.",
             reply_markup=_challenge_proof_keyboard(),
@@ -1876,20 +2154,24 @@ async def receive_challenge_proof(
 async def submit_challenge_noproof_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle 'Submit Without Proof' or 'Cancel' inline buttons in SUBMIT_CHALLENGE_PROOF."""
+    """Handle 'Submit Without Proof', 'Back', or 'Cancel' buttons in SUBMIT_CHALLENGE_PROOF."""
     query = update.callback_query
     if not query or not query.message or not update.effective_user:
         return ConversationHandler.END
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     if data == "subchal:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
+    if data == "subchal:back":
+        context.user_data.pop("challenge_id", None)
+        await query.answer()
+        return await prompt_open_challenges_for_submit(
+            update, context, update.effective_user.id
+        )
     if data == "subchal:noproof":
         await query.answer("Submitting without proof...")
         return await _create_and_notify_challenge_submission(
@@ -1940,20 +2222,26 @@ async def withdraw_challenge_cmd(
     store = _store(context)
     user_id = update.effective_user.id
     if not store.is_registered(user_id):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
         return
     if not context.args or len(context.args) != 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /withdrawchallenge <challenge_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     challenge_id = _parse_positive_int(context.args[0], strip_hash=True)
     if challenge_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /withdrawchallenge <challenge_id>",
             reply_markup=_menu_button_markup(),
         )
@@ -1971,8 +2259,12 @@ async def withdraw_challenge_cmd(
             target_id=challenge_id,
             details=reply_msg,
         )
-    await update.effective_message.reply_text(
-        reply_msg, reply_markup=_menu_button_markup()
+    await _render_screen(
+        update,
+        context,
+        reply_msg,
+        reply_markup=_menu_button_markup(),
+        track=not ok,
     )
 
 
@@ -2261,10 +2553,31 @@ async def challenge_review_prompt_entry_callback(
 
     await query.answer()
     if query.message:
-        await query.message.reply_text(
-            f"✏️ Send the rejection reason for Challenge Submission #{sub_id} (or /cancel):"
+        await _render_screen(
+            update,
+            context,
+            f"✏️ Send the rejection reason for Challenge Submission #{sub_id} (or /cancel):",
+            reply_markup=_nav_markup(cancel_cb="creview:cancel_reason"),
+            track=True,
+            delete_previous=False,
+            force_new=True,
         )
     return CHALLENGE_REVIEW_REJECT_REASON
+
+
+async def challenge_review_cancel_reason_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Cancel entering a challenge rejection reason via inline Cancel button."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    await query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
+    return ConversationHandler.END
 
 
 async def challenge_review_reject_reason_text(
@@ -2274,8 +2587,11 @@ async def challenge_review_reject_reason_text(
         return ConversationHandler.END
     reason = _sanitize_single_line(update.effective_message.text or "")
     if not reason:
-        await update.effective_message.reply_text(
-            "Please enter a non-empty rejection reason, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a non-empty rejection reason, or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="creview:cancel_reason"),
         )
         return CHALLENGE_REVIEW_REJECT_REASON
 
@@ -2288,8 +2604,11 @@ async def challenge_review_reject_reason_text(
     )
     _clear_conversation_data(context)
     if sub_id is None:
-        await update.effective_message.reply_text(
-            "Review session expired.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "Review session expired.",
+            reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
@@ -2298,7 +2617,9 @@ async def challenge_review_reject_reason_text(
         int(sub_id), "rejected", reviewer_id=update.effective_user.id, rejection_reason=reason
     )
     if not reviewed:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Challenge submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -2312,9 +2633,12 @@ async def challenge_review_reject_reason_text(
         target_id=int(sub_id),
         details=f"Challenge sub #{sub_id} ({reviewed['full_name']} — {reviewed['challenge_name']}) rejected: {reason}",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Challenge submission #{sub_id} rejected (Reason: {reason}).",
         reply_markup=_post_review_nav_markup(store),
+        track=False,
     )
     admin_display = update.effective_user.first_name or "Admin"
     await _finalize_challenge_review(
@@ -2336,23 +2660,28 @@ async def all_challenge_submissions_cmd(
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     status_filter = "all"
     if context.args:
         status_filter = context.args[0].strip().lower()
         if status_filter not in {"all", "pending", "approved", "rejected"}:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "Usage: /challengesubmissions [all|pending|approved|rejected]",
                 reply_markup=_menu_button_markup(),
             )
             return
     rows = _store(context).all_challenge_submissions(status_filter=status_filter)
     if not rows:
-        await update.effective_message.reply_text(
-            "No challenge submissions found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "No challenge submissions found.",
+            reply_markup=_menu_button_markup(),
         )
         return
 
@@ -2371,8 +2700,8 @@ async def all_challenge_submissions_cmd(
             f"#{row['challenge_id']} {row['challenge_name']} [{badge}]"
         )
     lines.append("\nTip: Use /challengesubmission <id> to view proof & review card.")
-    await _reply_chunked(
-        update.effective_message, "\n".join(lines), reply_markup=_menu_button_markup()
+    await _render_screen(
+        update, context, "\n".join(lines), reply_markup=_menu_button_markup()
     )
 
 
@@ -2383,19 +2712,23 @@ async def view_challenge_submission_cmd(
     if not update.effective_message or not update.effective_chat:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     if not context.args:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /challengesubmission <submission_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     sub_id = _parse_positive_int(context.args[0], strip_hash=True)
     if sub_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /challengesubmission <submission_id>",
             reply_markup=_menu_button_markup(),
         )
@@ -2403,7 +2736,9 @@ async def view_challenge_submission_cmd(
     store = _store(context)
     sub = store.get_challenge_submission(sub_id)
     if not sub:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge submission #{sub_id} not found.",
             reply_markup=_menu_button_markup(),
         )
@@ -2432,7 +2767,9 @@ async def view_challenge_submission_cmd(
             )
     except Exception:
         LOGGER.warning("Failed to send challenge submission %s proof to admin", sub_id)
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge submission #{sub_id} by {sub['full_name']} for '{sub['challenge_name']}' "
             f"(Status: {sub['status']}) — could not load proof preview.",
             reply_markup=_menu_button_markup(),
@@ -2446,15 +2783,17 @@ async def review_challenge_cmd(
     if not update.effective_user or not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     cmd_token = (update.effective_message.text or "").split()[0].lower()
     is_approve = cmd_token.startswith("/approve")
     sub_id = _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
     if sub_id is None or (is_approve and len(context.args) != 1):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /approvechallenge <id> or /rejectchallenge <id> [reason]",
             reply_markup=_menu_button_markup(),
         )
@@ -2471,7 +2810,9 @@ async def review_challenge_cmd(
         sub_id, status, reviewer_id=update.effective_user.id, rejection_reason=rejection_reason
     )
     if not reviewed:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Challenge submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -2486,9 +2827,12 @@ async def review_challenge_cmd(
         details=f"Challenge sub #{sub_id} ({reviewed['full_name']} — {reviewed['challenge_name']}) {status}"
         + (f" ({rejection_reason})" if rejection_reason else ""),
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Challenge submission #{sub_id} {status}.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     admin_display = update.effective_user.first_name or "Admin"
     decision_text = "APPROVED ✅" if is_approve else "REJECTED ❌"
@@ -2511,32 +2855,40 @@ async def reopen_challenge_submission_cmd(
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     sub_id = _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
     if sub_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /reopenchallenge <submission_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     sub, error = _store(context).reopen_challenge_submission(sub_id)
     if error == "not_found":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge submission #{sub_id} not found.",
             reply_markup=_menu_button_markup(),
         )
         return
     if error == "already_pending":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Challenge submission #{sub_id} is already pending review.",
             reply_markup=_menu_button_markup(),
         )
         return
     if error == "conflict_active_submission":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Cannot reopen challenge submission #{sub_id}: student already has another pending or approved submission for that challenge.",
             reply_markup=_menu_button_markup(),
         )
@@ -2550,9 +2902,12 @@ async def reopen_challenge_submission_cmd(
         target_id=sub_id,
         details=f"Reopened challenge submission #{sub_id} ({sub['full_name']} — {sub['challenge_name']})",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Challenge submission #{sub_id} reopened to pending. Use /challengesubmission {sub_id} to review it.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     try:
         await context.bot.send_message(

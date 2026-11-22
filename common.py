@@ -7,7 +7,8 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Sequence
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes, filters
 
 if TYPE_CHECKING:
@@ -202,11 +203,43 @@ def _post_review_nav_markup(store: LeagueStore) -> InlineKeyboardMarkup:
     return _menu_button_markup()
 
 
-async def _reply_chunked(message: Any, text: str, **kwargs: Any) -> None:
-    """Sends a potentially long message split cleanly under Telegram's 4096-char limit."""
+def _nav_row(
+    back_cb: Optional[str] = None, cancel_cb: Optional[str] = None
+) -> list[InlineKeyboardButton]:
+    """Build a standard Back / Cancel inline button row."""
+    row: list[InlineKeyboardButton] = []
+    if back_cb:
+        row.append(InlineKeyboardButton("⬅️ Back", callback_data=back_cb))
+    if cancel_cb:
+        row.append(InlineKeyboardButton("Cancel ❌", callback_data=cancel_cb))
+    return row
+
+
+def _nav_markup(
+    back_cb: Optional[str] = None, cancel_cb: Optional[str] = None
+) -> InlineKeyboardMarkup:
+    """Build a single-row inline keyboard with Back and/or Cancel buttons."""
+    return InlineKeyboardMarkup([_nav_row(back_cb=back_cb, cancel_cb=cancel_cb)])
+
+
+def _is_media_message(message: Any) -> bool:
+    """Return True if message carries media/caption and cannot be edited with edit_message_text."""
+    if message is None:
+        return False
+    return bool(
+        getattr(message, "caption", None) is not None
+        or getattr(message, "photo", None)
+        or getattr(message, "video", None)
+        or getattr(message, "document", None)
+        or getattr(message, "animation", None)
+        or getattr(message, "video_note", None)
+    )
+
+
+def _split_text_chunks(text: str) -> list[str]:
+    """Split text cleanly into chunks fitting under Telegram's 4096-character limit."""
     if len(text) <= MAX_TELEGRAM_MESSAGE_LENGTH:
-        await message.reply_text(text, **kwargs)
-        return
+        return [text]
 
     chunks: list[str] = []
     current_lines: list[str] = []
@@ -233,11 +266,205 @@ async def _reply_chunked(message: Any, text: str, **kwargs: Any) -> None:
 
     if current_lines:
         chunks.append("\n".join(current_lines))
+    return chunks
+
+
+def _track_ui_message(
+    context: ContextTypes.DEFAULT_TYPE,
+    sent_msg: Any,
+    *,
+    fallback_chat_id: Optional[int] = None,
+    track: bool = True,
+) -> None:
+    """Record or clear the active ephemeral UI message for single-message substitution."""
+    user_data = getattr(context, "user_data", None)
+    if not isinstance(user_data, dict):
+        return
+    if not track:
+        user_data.pop("_ui_msg", None)
+        return
+    msg_id = getattr(sent_msg, "message_id", None)
+    chat_obj = getattr(sent_msg, "chat", None)
+    chat_id = getattr(chat_obj, "id", None)
+    if not isinstance(chat_id, int):
+        chat_id = fallback_chat_id
+    if isinstance(chat_id, int) and isinstance(msg_id, int):
+        user_data["_ui_msg"] = (chat_id, msg_id)
+
+
+async def _delete_tracked_ui_message(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: Optional[int],
+    *,
+    exclude_message_id: Optional[int] = None,
+) -> None:
+    """Best-effort delete (or strip buttons from) the previously tracked ephemeral UI message."""
+    user_data = getattr(context, "user_data", None)
+    if not isinstance(user_data, dict):
+        return
+    prev = user_data.pop("_ui_msg", None)
+    if not isinstance(prev, tuple) or len(prev) != 2:
+        return
+    prev_chat_id, prev_msg_id = prev
+    if not isinstance(prev_chat_id, int) or not isinstance(prev_msg_id, int):
+        return
+    if chat_id is not None and prev_chat_id != chat_id:
+        return
+    if exclude_message_id is not None and prev_msg_id == exclude_message_id:
+        return
+    bot = getattr(context, "bot", None)
+    if bot is None:
+        return
+    try:
+        await bot.delete_message(chat_id=prev_chat_id, message_id=prev_msg_id)
+    except Exception:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=prev_chat_id, message_id=prev_msg_id, reply_markup=None
+            )
+        except Exception:
+            pass
+
+
+async def _prepare_media_reply(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Clean up the active picker/UI message before sending a fresh media + caption/text response."""
+    raw_query = getattr(update, "callback_query", None)
+    query = raw_query if isinstance(raw_query, CallbackQuery) else None
+    if query is not None and query.message is not None:
+        qmsg = query.message
+        chat_id = getattr(getattr(qmsg, "chat", None), "id", None)
+        msg_id = getattr(qmsg, "message_id", None)
+        await _delete_tracked_ui_message(
+            context,
+            chat_id if isinstance(chat_id, int) else None,
+            exclude_message_id=msg_id if isinstance(msg_id, int) else None,
+        )
+        if not _is_media_message(qmsg):
+            try:
+                await qmsg.delete()
+            except Exception:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+    elif update.effective_message is not None:
+        chat_id = getattr(getattr(update.effective_message, "chat", None), "id", None)
+        await _delete_tracked_ui_message(
+            context, chat_id if isinstance(chat_id, int) else None
+        )
+
+
+async def _render_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[str] = None,
+    track: bool = True,
+    delete_previous: bool = True,
+    force_new: bool = False,
+) -> Any:
+    """Render a bot screen: edit in place on text callbacks, or replace previous UI msg on commands/input."""
+    chunks = _split_text_chunks(text)
+    final_kwargs: dict[str, Any] = {}
+    if reply_markup is not None:
+        final_kwargs["reply_markup"] = reply_markup
+    if parse_mode is not None:
+        final_kwargs["parse_mode"] = parse_mode
+    non_final_kwargs: dict[str, Any] = {}
+    if parse_mode is not None:
+        non_final_kwargs["parse_mode"] = parse_mode
+
+    raw_query = getattr(update, "callback_query", None)
+    query = raw_query if isinstance(raw_query, CallbackQuery) else None
+
+    if query is not None and query.message is not None and not force_new:
+        qmsg = query.message
+        chat_id = getattr(getattr(qmsg, "chat", None), "id", None)
+        chat_id_int = chat_id if isinstance(chat_id, int) else None
+        msg_id = getattr(qmsg, "message_id", None)
+        msg_id_int = msg_id if isinstance(msg_id, int) else None
+
+        if not _is_media_message(qmsg):
+            if delete_previous:
+                await _delete_tracked_ui_message(
+                    context, chat_id_int, exclude_message_id=msg_id_int
+                )
+            if len(chunks) == 1:
+                try:
+                    edited = await query.edit_message_text(chunks[0], **final_kwargs)
+                    _track_ui_message(
+                        context, qmsg, fallback_chat_id=chat_id_int, track=track
+                    )
+                    return edited
+                except BadRequest as exc:
+                    if "message is not modified" in str(exc).lower():
+                        _track_ui_message(
+                            context, qmsg, fallback_chat_id=chat_id_int, track=track
+                        )
+                        return qmsg
+                except Exception:
+                    pass
+            else:
+                try:
+                    await query.edit_message_text(chunks[0], **non_final_kwargs)
+                    last_sent: Any = qmsg
+                    for idx, chunk in enumerate(chunks[1:], 1):
+                        kw = final_kwargs if idx == len(chunks) - 1 else non_final_kwargs
+                        last_sent = await qmsg.reply_text(chunk, **kw)
+                    _track_ui_message(
+                        context, last_sent, fallback_chat_id=chat_id_int, track=track
+                    )
+                    return last_sent
+                except Exception:
+                    pass
+        else:
+            # Clicked button on a media/video card: preserve the media card and open a fresh text message.
+            if delete_previous:
+                await _delete_tracked_ui_message(
+                    context, chat_id_int, exclude_message_id=msg_id_int
+                )
+
+        last_sent = None
+        for idx, chunk in enumerate(chunks):
+            kw = final_kwargs if idx == len(chunks) - 1 else non_final_kwargs
+            last_sent = await qmsg.reply_text(chunk, **kw)
+        _track_ui_message(
+            context, last_sent, fallback_chat_id=chat_id_int, track=track
+        )
+        return last_sent
+
+    message = update.effective_message
+    if message is None:
+        return None
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    chat_id_int = chat_id if isinstance(chat_id, int) else None
+    if delete_previous:
+        await _delete_tracked_ui_message(context, chat_id_int)
+
+    last_sent = None
+    for idx, chunk in enumerate(chunks):
+        kw = final_kwargs if idx == len(chunks) - 1 else non_final_kwargs
+        last_sent = await message.reply_text(chunk, **kw)
+    _track_ui_message(context, last_sent, fallback_chat_id=chat_id_int, track=track)
+    return last_sent
+
+
+async def _reply_chunked(message: Any, text: str, **kwargs: Any) -> Any:
+    """Sends a potentially long message split cleanly under Telegram's 4096-char limit."""
+    chunks = _split_text_chunks(text)
+    if len(chunks) == 1:
+        return await message.reply_text(chunks[0], **kwargs)
 
     non_final_kwargs = {k: v for k, v in kwargs.items() if k != "reply_markup"}
+    last_sent: Any = None
     for idx, chunk in enumerate(chunks):
         chunk_kwargs = kwargs if idx == len(chunks) - 1 else non_final_kwargs
-        await message.reply_text(chunk, **chunk_kwargs)
+        last_sent = await message.reply_text(chunk, **chunk_kwargs)
+    return last_sent
 
 
 def _store(context: ContextTypes.DEFAULT_TYPE) -> LeagueStore:
@@ -368,141 +595,222 @@ def _log_action(
         pass
 
 
+def _unregistered_menu_rows() -> list[list[InlineKeyboardButton]]:
+    """Inline button rows for unregistered users (without climber-only actions)."""
+    return [
+        [
+            InlineKeyboardButton("📝 Register", callback_data="gui:cmd:register"),
+        ],
+        [
+            InlineKeyboardButton("🧗 Routes", callback_data="gui:cmd:routes"),
+            InlineKeyboardButton("🔍 Route Info", callback_data="gui:cmd:route"),
+        ],
+        [
+            InlineKeyboardButton("🎯 Challenges", callback_data="gui:cmd:challenges"),
+            InlineKeyboardButton("🔎 Challenge Info", callback_data="gui:cmd:challenge"),
+        ],
+        [
+            InlineKeyboardButton("🏆 Leaderboard", callback_data="gui:cmd:leaderboard"),
+            InlineKeyboardButton("🪪 My Role", callback_data="gui:cmd:role"),
+        ],
+        [
+            InlineKeyboardButton("📖 Rules", callback_data="gui:cmd:rules"),
+            InlineKeyboardButton("⌨️ Commands", callback_data="gui:cmd:commands"),
+        ],
+    ]
+
+
 def _unregistered_menu_keyboard() -> InlineKeyboardMarkup:
     """GUI menu shown to unregistered users (without climber-only actions)."""
-    return InlineKeyboardMarkup(
+    return InlineKeyboardMarkup(_unregistered_menu_rows())
+
+
+def _climber_menu_rows() -> list[list[InlineKeyboardButton]]:
+    """Inline button rows for registered Climbers (without the Register option)."""
+    return [
         [
-            [
-                InlineKeyboardButton("📝 Register", callback_data="gui:cmd:register"),
-            ],
-            [
-                InlineKeyboardButton("🧗 Routes", callback_data="gui:cmd:routes"),
-                InlineKeyboardButton("🔍 Route Info", callback_data="gui:cmd:route"),
-            ],
-            [
-                InlineKeyboardButton("🎯 Challenges", callback_data="gui:cmd:challenges"),
-                InlineKeyboardButton("🔎 Challenge Info", callback_data="gui:cmd:challenge"),
-            ],
-            [
-                InlineKeyboardButton("🏆 Leaderboard", callback_data="gui:cmd:leaderboard"),
-                InlineKeyboardButton("🪪 My Role", callback_data="gui:cmd:role"),
-            ],
-            [
-                InlineKeyboardButton("📖 Rules", callback_data="gui:cmd:rules"),
-                InlineKeyboardButton("⌨️ Commands", callback_data="gui:cmd:commands"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("🧗 Routes", callback_data="gui:cmd:routes"),
+            InlineKeyboardButton("🔍 Route Info", callback_data="gui:cmd:route"),
+        ],
+        [
+            InlineKeyboardButton("🎯 Challenges", callback_data="gui:cmd:challenges"),
+            InlineKeyboardButton("🔎 Challenge Info", callback_data="gui:cmd:challenge"),
+        ],
+        [
+            InlineKeyboardButton("🎥 Submit Route", callback_data="gui:cmd:submit"),
+            InlineKeyboardButton("🎬 Submit Challenge", callback_data="gui:cmd:submitchallenge"),
+        ],
+        [
+            InlineKeyboardButton("↩️ Withdraw", callback_data="gui:cmd:withdraw"),
+            InlineKeyboardButton("🏆 Leaderboard", callback_data="gui:cmd:leaderboard"),
+        ],
+        [
+            InlineKeyboardButton("👤 My Profile", callback_data="gui:cmd:profile"),
+            InlineKeyboardButton("✏️ Edit Profile", callback_data="gui:cmd:editprofile"),
+        ],
+        [
+            InlineKeyboardButton("🪪 My Role", callback_data="gui:cmd:role"),
+            InlineKeyboardButton("📖 Rules", callback_data="gui:cmd:rules"),
+            InlineKeyboardButton("⌨️ Commands", callback_data="gui:cmd:commands"),
+        ],
+    ]
 
 
 def _climber_menu_keyboard() -> InlineKeyboardMarkup:
     """GUI menu shown to registered Climbers (without the Register option)."""
-    return InlineKeyboardMarkup(
+    return InlineKeyboardMarkup(_climber_menu_rows())
+
+
+def _routesetter_menu_rows() -> list[list[InlineKeyboardButton]]:
+    """Inline button rows for Routesetters and Admins."""
+    return [
         [
-            [
-                InlineKeyboardButton("🧗 Routes", callback_data="gui:cmd:routes"),
-                InlineKeyboardButton("🔍 Route Info", callback_data="gui:cmd:route"),
-            ],
-            [
-                InlineKeyboardButton("🎯 Challenges", callback_data="gui:cmd:challenges"),
-                InlineKeyboardButton("🔎 Challenge Info", callback_data="gui:cmd:challenge"),
-            ],
-            [
-                InlineKeyboardButton("🎥 Submit Route", callback_data="gui:cmd:submit"),
-                InlineKeyboardButton("🎬 Submit Challenge", callback_data="gui:cmd:submitchallenge"),
-            ],
-            [
-                InlineKeyboardButton("↩️ Withdraw", callback_data="gui:cmd:withdraw"),
-                InlineKeyboardButton("🏆 Leaderboard", callback_data="gui:cmd:leaderboard"),
-            ],
-            [
-                InlineKeyboardButton("👤 My Profile", callback_data="gui:cmd:profile"),
-                InlineKeyboardButton("✏️ Edit Profile", callback_data="gui:cmd:editprofile"),
-            ],
-            [
-                InlineKeyboardButton("🪪 My Role", callback_data="gui:cmd:role"),
-                InlineKeyboardButton("📖 Rules", callback_data="gui:cmd:rules"),
-                InlineKeyboardButton("⌨️ Commands", callback_data="gui:cmd:commands"),
-            ],
-        ]
-    )
+            InlineKeyboardButton("➕ Add Route", callback_data="gui:cmd:addroute"),
+            InlineKeyboardButton("✏️ Edit Route", callback_data="gui:cmd:editroute"),
+        ],
+        [
+            InlineKeyboardButton("➕ Add Challenge", callback_data="gui:cmd:addchallenge"),
+            InlineKeyboardButton("✏️ Edit Challenge", callback_data="gui:cmd:editchallenge"),
+        ],
+        [
+            InlineKeyboardButton(
+                "📋 All Routes (incl. Inactive)", callback_data="gui:cmd:routes_all"
+            ),
+            InlineKeyboardButton(
+                "🎯 All Challenges (incl. Inactive)", callback_data="gui:cmd:challenges_all"
+            ),
+        ],
+    ]
 
 
 def _routesetter_menu_keyboard() -> InlineKeyboardMarkup:
     """GUI menu shown to Routesetters and Admins."""
-    return InlineKeyboardMarkup(
+    return InlineKeyboardMarkup(_routesetter_menu_rows())
+
+
+def _admin_menu_rows() -> list[list[InlineKeyboardButton]]:
+    """Inline button rows shown exclusively to Admins."""
+    return [
         [
-            [
-                InlineKeyboardButton("➕ Add Route", callback_data="gui:cmd:addroute"),
-                InlineKeyboardButton("✏️ Edit Route", callback_data="gui:cmd:editroute"),
-            ],
-            [
-                InlineKeyboardButton("➕ Add Challenge", callback_data="gui:cmd:addchallenge"),
-                InlineKeyboardButton("✏️ Edit Challenge", callback_data="gui:cmd:editchallenge"),
-            ],
-            [
-                InlineKeyboardButton(
-                    "📋 All Routes (incl. Inactive)", callback_data="gui:cmd:routes_all"
-                ),
-                InlineKeyboardButton(
-                    "🎯 All Challenges (incl. Inactive)", callback_data="gui:cmd:challenges_all"
-                ),
-            ],
-        ]
-    )
+            InlineKeyboardButton("⏳ Pending", callback_data="gui:cmd:pending"),
+            InlineKeyboardButton("📋 All Submissions", callback_data="gui:cmd:submissions"),
+        ],
+        [
+            InlineKeyboardButton("🔎 View Submission", callback_data="gui:cmd:submission"),
+            InlineKeyboardButton(
+                "🪪 Profile Requests", callback_data="gui:cmd:profilerequests"
+            ),
+        ],
+        [
+            InlineKeyboardButton("🔧 Routesetters", callback_data="gui:cmd:routesetters"),
+            InlineKeyboardButton("📜 Logs", callback_data="gui:cmd:logs"),
+        ],
+        [
+            InlineKeyboardButton("📊 Export CSV", callback_data="gui:cmd:export"),
+            InlineKeyboardButton("📢 Broadcast", callback_data="gui:cmd:broadcast"),
+        ],
+    ]
 
 
 def _admin_menu_keyboard() -> InlineKeyboardMarkup:
     """GUI menu shown exclusively to Admins."""
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("⏳ Pending", callback_data="gui:cmd:pending"),
-                InlineKeyboardButton("📋 All Submissions", callback_data="gui:cmd:submissions"),
-            ],
-            [
-                InlineKeyboardButton("🔎 View Submission", callback_data="gui:cmd:submission"),
-                InlineKeyboardButton(
-                    "🪪 Profile Requests", callback_data="gui:cmd:profilerequests"
-                ),
-            ],
-            [
-                InlineKeyboardButton("🔧 Routesetters", callback_data="gui:cmd:routesetters"),
-                InlineKeyboardButton("📜 Logs", callback_data="gui:cmd:logs"),
-            ],
-            [
-                InlineKeyboardButton("📊 Export CSV", callback_data="gui:cmd:export"),
-                InlineKeyboardButton("📢 Broadcast", callback_data="gui:cmd:broadcast"),
-            ],
+    return InlineKeyboardMarkup(_admin_menu_rows())
+
+
+def _get_allowed_menu_pages(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> list[tuple[str, str, str, list[list[InlineKeyboardButton]]]]:
+    """Return ordered list of (key, tab_label, header_text, rows) pages the user is allowed to see."""
+    pages: list[tuple[str, str, str, list[list[InlineKeyboardButton]]]] = []
+    if _is_registered(update, context):
+        pages.append(
+            (
+                "climber",
+                "🧗 Climber",
+                "🧗 Climber Menu — select an action below:",
+                _climber_menu_rows(),
+            )
+        )
+    else:
+        pages.append(
+            (
+                "unregistered",
+                "👤 Guest",
+                "👤 Unregistered Menu — register to unlock climber features:",
+                _unregistered_menu_rows(),
+            )
+        )
+    if _can_manage_routes(update, context):
+        pages.append(
+            (
+                "routesetter",
+                "🔧 Routesetter",
+                "🔧 Routesetter Menu — manage climbing routes & challenges:",
+                _routesetter_menu_rows(),
+            )
+        )
+    if _is_admin(update):
+        pages.append(
+            (
+                "admin",
+                "🛡️ Admin",
+                "🛡️ Admin Menu — competition administration:",
+                _admin_menu_rows(),
+            )
+        )
+    return pages
+
+
+def _build_menu_page(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: Optional[int] = None,
+) -> tuple[str, InlineKeyboardMarkup, int]:
+    """Build (header_text, InlineKeyboardMarkup, clamped_page) for a single paged role menu."""
+    pages = _get_allowed_menu_pages(update, context)
+    user_data = getattr(context, "user_data", None)
+    if page is None:
+        raw_page = user_data.get("menu_page", 0) if isinstance(user_data, dict) else 0
+        page_idx = raw_page if isinstance(raw_page, int) else 0
+    else:
+        page_idx = int(page)
+    page_idx = max(0, min(page_idx, len(pages) - 1))
+    if isinstance(user_data, dict):
+        user_data["menu_page"] = page_idx
+
+    _key, _tab, header, base_rows = pages[page_idx]
+    rows = [list(r) for r in base_rows]
+    if len(pages) > 1:
+        header = f"{header[:-1]} (Page {page_idx + 1}/{len(pages)}):"
+        tab_row = [
+            InlineKeyboardButton(
+                f"• {tab} •" if i == page_idx else tab,
+                callback_data=f"gui:menu:{i}",
+            )
+            for i, (_k, tab, _h, _r) in enumerate(pages)
         ]
-    )
+        rows.append(tab_row)
+    return header, InlineKeyboardMarkup(rows), page_idx
 
 
 async def _send_role_menus(
     message: Any,
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
+    *,
+    page: Optional[int] = None,
+    force_new: bool = False,
 ) -> None:
-    """Send the Unregistered or Climber Menu, plus Routesetter and Admin Menus as applicable."""
-    if _is_registered(update, context):
-        primary_header = "🧗 Climber Menu — select an action below:"
-        primary_markup = _climber_menu_keyboard()
-    else:
-        primary_header = "👤 Unregistered Menu — register to unlock climber features:"
-        primary_markup = _unregistered_menu_keyboard()
-
-    await message.reply_text(primary_header, reply_markup=primary_markup)
-
-    if _can_manage_routes(update, context):
-        await message.reply_text(
-            "🔧 Routesetter Menu — manage climbing routes & challenges:",
-            reply_markup=_routesetter_menu_keyboard(),
-        )
-    if _is_admin(update):
-        await message.reply_text(
-            "🛡️ Admin Menu — competition administration:",
-            reply_markup=_admin_menu_keyboard(),
-        )
+    """Render the user's single paged role-based GUI menu (editing in place on callbacks)."""
+    header, markup, _idx = _build_menu_page(update, context, page=page)
+    await _render_screen(
+        update,
+        context,
+        header,
+        reply_markup=markup,
+        track=True,
+        force_new=force_new,
+    )
 
 
 def _clear_conversation_data(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -555,13 +863,18 @@ def _extract_command_and_args(
 
 
 def _non_text_prompt(
-    prompt: str, next_state: int
+    prompt: str,
+    next_state: int,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[int]]:
     """Creates a ConversationHandler state callback that prompts for valid input and stays in state."""
 
     async def _handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         if update.effective_message:
-            await update.effective_message.reply_text(prompt)
+            await _render_screen(
+                update, context, prompt, reply_markup=reply_markup, track=True
+            )
         return next_state
 
     return _handler

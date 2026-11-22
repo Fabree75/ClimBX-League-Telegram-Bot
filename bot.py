@@ -15,7 +15,7 @@ import os
 import warnings
 from pathlib import Path
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -94,6 +94,8 @@ from common import (
     _is_valid_email,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _non_text_prompt,
     _parse_positive_int,
     _reply_chunked,
@@ -109,13 +111,17 @@ from handlers.challenges import (
     addchallenge_description_skip,
     addchallenge_description_text,
     addchallenge_name,
+    addchallenge_name_callback,
     addchallenge_photos_callback,
     addchallenge_photos_done,
+    addchallenge_photos_non_image,
     addchallenge_points,
+    addchallenge_points_callback,
     addchallenge_receive_photo,
     all_challenge_submissions_cmd,
     challenge_info_cmd,
     challenge_review_callback,
+    challenge_review_cancel_reason_callback,
     challenge_review_prompt_entry_callback,
     challenge_review_reject_reason_text,
     challenge_view_callback,
@@ -133,6 +139,7 @@ from handlers.challenges import (
     editchallenge_receive_photo,
     editchallenge_select_callback,
     editchallenge_select_text,
+    editchallenge_substate_nav_callback,
     receive_challenge_proof,
     reopen_challenge_submission_cmd,
     review_challenge_cmd,
@@ -155,6 +162,7 @@ from handlers.general import (
     commands_command,
     export_results,
     gui_callback,
+    gui_cancel_prompt_callback,
     gui_conversation_entry_callback,
     gui_prompt_input_text,
     leaderboard,
@@ -176,6 +184,9 @@ from handlers.registration import (
     editprofile_name_text,
     editprofile_start,
     editprofile_username_text,
+    register_back_to_name,
+    register_back_to_username,
+    register_cancel_callback,
     register_confirm_callback,
     register_confirm_text,
     register_email,
@@ -196,9 +207,12 @@ from handlers.routes import (
     addroute_duration_skip,
     addroute_duration_text,
     addroute_name,
+    addroute_name_callback,
     addroute_photos_callback,
     addroute_photos_done,
+    addroute_photos_non_image,
     addroute_points,
+    addroute_points_callback,
     addroute_receive_photo,
     addroute_zone_callback,
     addroute_zone_non_text,
@@ -219,6 +233,7 @@ from handlers.routes import (
     editroute_receive_photo,
     editroute_select_callback,
     editroute_select_text,
+    editroute_substate_nav_callback,
     editroute_zone_callback,
     editroute_zone_non_text,
     editroute_zone_text,
@@ -235,8 +250,11 @@ from handlers.submissions import (
     reopen_submission_cmd,
     review,
     review_callback,
+    review_cancel_reason_callback,
     review_prompt_entry_callback,
     review_reject_reason_text,
+    submit_proof_nav_callback,
+    submit_route_select_callback,
     submit_select_route,
     submit_start,
     view_submission,
@@ -416,11 +434,14 @@ def build_application(
             ],
             states={
                 REGISTER_NAME: [
+                    CallbackQueryHandler(register_cancel_callback, pattern=r"^reg:cancel$"),
                     MessageHandler(text_msg, register_name),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
-                            "Please send your full name as text, or /cancel.", REGISTER_NAME
+                            "Please send your full name as text, or /cancel.",
+                            REGISTER_NAME,
+                            reply_markup=_nav_markup(cancel_cb="reg:cancel"),
                         ),
                     ),
                 ],
@@ -428,6 +449,8 @@ def build_application(
                     CallbackQueryHandler(
                         register_skip_username, pattern=r"^reg:skip_username$"
                     ),
+                    CallbackQueryHandler(register_back_to_name, pattern=r"^reg:back$"),
+                    CallbackQueryHandler(register_cancel_callback, pattern=r"^reg:cancel$"),
                     CommandHandler("skip", register_skip_username, filters=MSG_COMMAND_FILTER),
                     MessageHandler(text_msg, register_username),
                     MessageHandler(
@@ -435,29 +458,48 @@ def build_application(
                         _non_text_prompt(
                             "Please send your username as text (or tap Skip Username ➡️ / send /skip), or /cancel.",
                             REGISTER_USERNAME,
+                            reply_markup=InlineKeyboardMarkup(
+                                [
+                                    [
+                                        InlineKeyboardButton(
+                                            "Skip Username ➡️",
+                                            callback_data="reg:skip_username",
+                                        )
+                                    ],
+                                    _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+                                ]
+                            ),
                         ),
                     ),
                 ],
                 REGISTER_EMAIL: [
+                    CallbackQueryHandler(register_back_to_username, pattern=r"^reg:back$"),
+                    CallbackQueryHandler(register_cancel_callback, pattern=r"^reg:cancel$"),
                     MessageHandler(text_msg, register_email),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send your @polytechnique.edu email address as text, or /cancel.",
                             REGISTER_EMAIL,
+                            reply_markup=_nav_markup(
+                                back_cb="reg:back", cancel_cb="reg:cancel"
+                            ),
                         ),
                     ),
                 ],
                 REGISTER_CONFIRM: [
                     CallbackQueryHandler(
-                        register_confirm_callback, pattern=r"^reg:(confirm|cancel)$"
+                        register_confirm_callback, pattern=r"^reg:(confirm|back|cancel)$"
                     ),
                     MessageHandler(text_msg, register_confirm_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
-                            "Please tap Confirm & Register ✅ or Cancel ❌ above (or /cancel).",
+                            "Please tap Confirm & Register ✅, Back ⬅️, or Cancel ❌ above (or /cancel).",
                             REGISTER_CONFIRM,
+                            reply_markup=_nav_markup(
+                                back_cb="reg:back", cancel_cb="reg:cancel"
+                            ),
                         ),
                     ),
                 ],
@@ -468,22 +510,30 @@ def build_application(
                         _non_text_prompt(
                             "Please tap one of the profile buttons above, or /cancel.",
                             EDITPROFILE_MENU,
+                            reply_markup=_nav_markup(cancel_cb="editprof:cancel"),
                         ),
                     ),
                 ],
                 EDITPROFILE_NAME: [
+                    CallbackQueryHandler(
+                        editprofile_menu_callback, pattern=r"^editprof:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, editprofile_name_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the new full name as text, or /cancel.",
                             EDITPROFILE_NAME,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITPROFILE_USERNAME: [
                     CallbackQueryHandler(
-                        editprofile_menu_callback, pattern=r"^editprof:clear_username$"
+                        editprofile_menu_callback,
+                        pattern=r"^editprof:(clear_username|back|cancel)$",
                     ),
                     MessageHandler(text_msg, editprofile_username_text),
                     MessageHandler(
@@ -491,16 +541,36 @@ def build_application(
                         _non_text_prompt(
                             "Please send the new username as text (or tap Clear Username 🗑️), or /cancel.",
                             EDITPROFILE_USERNAME,
+                            reply_markup=InlineKeyboardMarkup(
+                                [
+                                    [
+                                        InlineKeyboardButton(
+                                            "Clear Username 🗑️",
+                                            callback_data="editprof:clear_username",
+                                        )
+                                    ],
+                                    _nav_row(
+                                        back_cb="editprof:back",
+                                        cancel_cb="editprof:cancel",
+                                    ),
+                                ]
+                            ),
                         ),
                     ),
                 ],
                 EDITPROFILE_EMAIL: [
+                    CallbackQueryHandler(
+                        editprofile_menu_callback, pattern=r"^editprof:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, editprofile_email_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the new @polytechnique.edu email address as text, or /cancel.",
                             EDITPROFILE_EMAIL,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
                         ),
                     ),
                 ],
@@ -514,21 +584,33 @@ def build_application(
                         _non_text_prompt(
                             "Please tap Confirm Changes ✅, Back ⬅️, or Cancel ❌ above (or /cancel).",
                             EDITPROFILE_CONFIRM,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
                         ),
                     ),
                 ],
                 SUBMIT_ROUTE: [
+                    CallbackQueryHandler(
+                        submit_route_select_callback,
+                        pattern=r"^subroute:(pick:[0-9]+|cancel)$",
+                    ),
                     MessageHandler(text_msg, submit_select_route),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
-                            "Please reply with a valid numeric route ID (e.g. 1), or /cancel.",
+                            "Please tap a route button above or reply with a valid numeric route ID (e.g. 1), or /cancel.",
                             SUBMIT_ROUTE,
+                            reply_markup=_nav_markup(cancel_cb="subroute:cancel"),
                         ),
                     ),
                 ],
                 SUBMIT_PROOF: [
-                    MessageHandler(MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND, receive_proof)
+                    CallbackQueryHandler(
+                        submit_proof_nav_callback,
+                        pattern=r"^subroute:(back|cancel)$",
+                    ),
+                    MessageHandler(MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND, receive_proof),
                 ],
                 ADDROUTE_CATEGORY: [
                     CallbackQueryHandler(
@@ -540,32 +622,46 @@ def build_application(
                         _non_text_prompt(
                             f"Please choose a category ({', '.join(ROUTE_CATEGORIES)}), or /cancel.",
                             ADDROUTE_CATEGORY,
+                            reply_markup=_nav_markup(cancel_cb="addroute:cancel"),
                         ),
                     ),
                 ],
                 ADDROUTE_NAME: [
+                    CallbackQueryHandler(
+                        addroute_name_callback, pattern=r"^addroute:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, addroute_name),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
-                            "Please send the route name as text, or /cancel.", ADDROUTE_NAME
+                            "Please send the route name as text, or /cancel.",
+                            ADDROUTE_NAME,
+                            reply_markup=_nav_markup(
+                                back_cb="addroute:back", cancel_cb="addroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 ADDROUTE_POINTS: [
+                    CallbackQueryHandler(
+                        addroute_points_callback, pattern=r"^addroute:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, addroute_points),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please enter the points as a positive number, or /cancel.",
                             ADDROUTE_POINTS,
+                            reply_markup=_nav_markup(
+                                back_cb="addroute:back", cancel_cb="addroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 ADDROUTE_DURATION: [
                     CallbackQueryHandler(
                         addroute_duration_callback,
-                        pattern=r"^addroute:(dur:(default|permanent)|cancel)$",
+                        pattern=r"^addroute:(dur:(default|permanent)|back|cancel)$",
                     ),
                     CommandHandler("skip", addroute_duration_skip, filters=MSG_COMMAND_FILTER),
                     MessageHandler(text_msg, addroute_duration_text),
@@ -575,18 +671,24 @@ def build_application(
                             f"Please enter a number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
                             f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), 'permanent', or tap a button above (or /cancel).",
                             ADDROUTE_DURATION,
+                            reply_markup=_nav_markup(
+                                back_cb="addroute:back", cancel_cb="addroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 ADDROUTE_ZONE: [
-                    CallbackQueryHandler(addroute_zone_callback, pattern=r"^addroute:skipzone$"),
+                    CallbackQueryHandler(
+                        addroute_zone_callback, pattern=r"^addroute:(skipzone|back|cancel)$"
+                    ),
                     CommandHandler("skip", addroute_zone_skip, filters=MSG_COMMAND_FILTER),
                     MessageHandler(text_msg, addroute_zone_text),
                     MessageHandler(non_text_msg, addroute_zone_non_text),
                 ],
                 ADDROUTE_PHOTOS: [
                     CallbackQueryHandler(
-                        addroute_photos_callback, pattern=r"^addroute:(done|cancel|setzone)$"
+                        addroute_photos_callback,
+                        pattern=r"^addroute:(done|cancel|setzone|back)$",
                     ),
                     CommandHandler(
                         ["done", "skip"], addroute_photos_done, filters=MSG_COMMAND_FILTER
@@ -594,10 +696,7 @@ def build_application(
                     MessageHandler(image_filter & ~filters.COMMAND, addroute_receive_photo),
                     MessageHandler(
                         MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
-                        _non_text_prompt(
-                            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
-                            ADDROUTE_PHOTOS,
-                        ),
+                        addroute_photos_non_image,
                     ),
                 ],
                 EDITROUTE_SELECT: [
@@ -610,6 +709,7 @@ def build_application(
                         _non_text_prompt(
                             "Please select a route button above or reply with a route ID, or /cancel.",
                             EDITROUTE_SELECT,
+                            reply_markup=_nav_markup(cancel_cb="editroute:cancel"),
                         ),
                     ),
                 ],
@@ -621,22 +721,30 @@ def build_application(
                         _non_text_prompt(
                             "Please tap one of the edit buttons above (or send /done or /cancel).",
                             EDITROUTE_MENU,
+                            reply_markup=_nav_markup(cancel_cb="editroute:cancel"),
                         ),
                     ),
                 ],
                 EDITROUTE_NAME: [
+                    CallbackQueryHandler(
+                        editroute_substate_nav_callback, pattern=r"^editroute:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, editroute_name_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the new route name as text, or /cancel.",
                             EDITROUTE_NAME,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:back", cancel_cb="editroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITROUTE_CATEGORY: [
                     CallbackQueryHandler(
-                        editroute_category_callback, pattern=r"^editroute:(cat:[0-9]+|back)$"
+                        editroute_category_callback,
+                        pattern=r"^editroute:(cat:[0-9]+|back|cancel)$",
                     ),
                     MessageHandler(text_msg, editroute_category_text),
                     MessageHandler(
@@ -644,23 +752,32 @@ def build_application(
                         _non_text_prompt(
                             f"Please choose a category ({', '.join(ROUTE_CATEGORIES)}), or /cancel.",
                             EDITROUTE_CATEGORY,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:back", cancel_cb="editroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITROUTE_POINTS: [
+                    CallbackQueryHandler(
+                        editroute_substate_nav_callback, pattern=r"^editroute:(back|cancel)$"
+                    ),
                     MessageHandler(text_msg, editroute_points_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please enter the points as a positive number, or /cancel.",
                             EDITROUTE_POINTS,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:back", cancel_cb="editroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITROUTE_DURATION: [
                     CallbackQueryHandler(
                         editroute_duration_callback,
-                        pattern=r"^editroute:(dur:(default|permanent)|back)$",
+                        pattern=r"^editroute:(dur:(default|permanent)|back|cancel)$",
                     ),
                     MessageHandler(text_msg, editroute_duration_text),
                     MessageHandler(
@@ -669,19 +786,24 @@ def build_application(
                             f"Please enter a number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
                             f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), or 'permanent', or /cancel.",
                             EDITROUTE_DURATION,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:back", cancel_cb="editroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITROUTE_ZONE: [
                     CallbackQueryHandler(
-                        editroute_zone_callback, pattern=r"^editroute:(clearzone|back)$"
+                        editroute_zone_callback,
+                        pattern=r"^editroute:(clearzone|back|cancel)$",
                     ),
                     MessageHandler(text_msg, editroute_zone_text),
                     MessageHandler(non_text_msg, editroute_zone_non_text),
                 ],
                 EDITROUTE_PHOTOS: [
                     CallbackQueryHandler(
-                        editroute_photos_callback, pattern=r"^editroute:photos_done$"
+                        editroute_photos_callback,
+                        pattern=r"^editroute:(photos_done|back|cancel)$",
                     ),
                     CommandHandler(
                         ["done", "skip"], editroute_photos_done, filters=MSG_COMMAND_FILTER
@@ -692,45 +814,63 @@ def build_application(
                         _non_text_prompt(
                             "Please send a picture (photo), or send /done when finished, or /cancel.",
                             EDITROUTE_PHOTOS,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:back", cancel_cb="editroute:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITROUTE_DELETE_CONFIRM: [
                     CallbackQueryHandler(
                         editroute_delete_confirm_callback,
-                        pattern=r"^editroute:(delete_confirm|delete_back)$",
+                        pattern=r"^editroute:(delete_confirm|delete_back|cancel)$",
                     ),
                     MessageHandler(
                         MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
                         _non_text_prompt(
-                            "Please tap Confirm Delete 🗑️ or Back ⬅️ above, or /cancel.",
+                            "Please tap Confirm Delete 🗑️, Back ⬅️, or Cancel ❌ above, or /cancel.",
                             EDITROUTE_DELETE_CONFIRM,
+                            reply_markup=_nav_markup(
+                                back_cb="editroute:delete_back",
+                                cancel_cb="editroute:cancel",
+                            ),
                         ),
                     ),
                 ],
                 REVIEW_REJECT_REASON: [
+                    CallbackQueryHandler(
+                        review_cancel_reason_callback,
+                        pattern=r"^review:cancel_reason$",
+                    ),
                     MessageHandler(text_msg, review_reject_reason_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the rejection reason as text, or /cancel.",
                             REVIEW_REJECT_REASON,
+                            reply_markup=_nav_markup(cancel_cb="review:cancel_reason"),
                         ),
                     ),
                 ],
                 GUI_PROMPT_INPUT: [
+                    CallbackQueryHandler(
+                        gui_cancel_prompt_callback,
+                        pattern=r"^gui:cancel_prompt$",
+                    ),
                     MessageHandler(text_msg, gui_prompt_input_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
-                            "Please send your reply as text, or /cancel.", GUI_PROMPT_INPUT
+                            "Please send your reply as text, or /cancel.",
+                            GUI_PROMPT_INPUT,
+                            reply_markup=_nav_markup(cancel_cb="gui:cancel_prompt"),
                         ),
                     ),
                 ],
                 SUBMIT_CHALLENGE: [
                     CallbackQueryHandler(
                         submit_challenge_select_callback,
-                        pattern=r"^subchal:pick:[0-9]+$",
+                        pattern=r"^subchal:(pick:[0-9]+|cancel)$",
                     ),
                     MessageHandler(text_msg, submit_challenge_select_text),
                     MessageHandler(
@@ -738,13 +878,14 @@ def build_application(
                         _non_text_prompt(
                             "Please tap a challenge button above or reply with a valid numeric challenge ID, or /cancel.",
                             SUBMIT_CHALLENGE,
+                            reply_markup=_nav_markup(cancel_cb="subchal:cancel"),
                         ),
                     ),
                 ],
                 SUBMIT_CHALLENGE_PROOF: [
                     CallbackQueryHandler(
                         submit_challenge_noproof_callback,
-                        pattern=r"^subchal:(noproof|cancel)$",
+                        pattern=r"^subchal:(noproof|back|cancel)$",
                     ),
                     CommandHandler(
                         "skip", submit_challenge_noproof_cmd, filters=MSG_COMMAND_FILTER
@@ -755,19 +896,23 @@ def build_application(
                     ),
                 ],
                 ADDCHALLENGE_NAME: [
+                    CallbackQueryHandler(
+                        addchallenge_name_callback, pattern=r"^addchal:cancel$"
+                    ),
                     MessageHandler(text_msg, addchallenge_name),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the challenge name as text, or /cancel.",
                             ADDCHALLENGE_NAME,
+                            reply_markup=_nav_markup(cancel_cb="addchal:cancel"),
                         ),
                     ),
                 ],
                 ADDCHALLENGE_DESCRIPTION: [
                     CallbackQueryHandler(
                         addchallenge_description_skip,
-                        pattern=r"^addchal:(skipdesc|cancel)$",
+                        pattern=r"^addchal:(skipdesc|back|cancel)$",
                     ),
                     CommandHandler(
                         "skip", addchallenge_description_skip, filters=MSG_COMMAND_FILTER
@@ -778,23 +923,33 @@ def build_application(
                         _non_text_prompt(
                             "Please send the challenge description as text (or tap Skip Description ➡️ / /skip), or /cancel.",
                             ADDCHALLENGE_DESCRIPTION,
+                            reply_markup=_nav_markup(
+                                back_cb="addchal:back", cancel_cb="addchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 ADDCHALLENGE_POINTS: [
+                    CallbackQueryHandler(
+                        addchallenge_points_callback,
+                        pattern=r"^addchal:(back|cancel)$",
+                    ),
                     MessageHandler(text_msg, addchallenge_points),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please enter the points as a positive number, or /cancel.",
                             ADDCHALLENGE_POINTS,
+                            reply_markup=_nav_markup(
+                                back_cb="addchal:back", cancel_cb="addchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 ADDCHALLENGE_PHOTOS: [
                     CallbackQueryHandler(
                         addchallenge_photos_callback,
-                        pattern=r"^addchal:(done|cancel)$",
+                        pattern=r"^addchal:(done|back|cancel)$",
                     ),
                     CommandHandler(
                         ["done", "skip"],
@@ -806,10 +961,7 @@ def build_application(
                     ),
                     MessageHandler(
                         MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
-                        _non_text_prompt(
-                            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
-                            ADDCHALLENGE_PHOTOS,
-                        ),
+                        addchallenge_photos_non_image,
                     ),
                 ],
                 EDITCHALLENGE_SELECT: [
@@ -823,6 +975,7 @@ def build_application(
                         _non_text_prompt(
                             "Please select a challenge button above or reply with a challenge ID, or /cancel.",
                             EDITCHALLENGE_SELECT,
+                            reply_markup=_nav_markup(cancel_cb="editchal:cancel"),
                         ),
                     ),
                 ],
@@ -834,23 +987,31 @@ def build_application(
                         _non_text_prompt(
                             "Please tap one of the edit buttons above (or send /done or /cancel).",
                             EDITCHALLENGE_MENU,
+                            reply_markup=_nav_markup(cancel_cb="editchal:cancel"),
                         ),
                     ),
                 ],
                 EDITCHALLENGE_NAME: [
+                    CallbackQueryHandler(
+                        editchallenge_substate_nav_callback,
+                        pattern=r"^editchal:(back|cancel)$",
+                    ),
                     MessageHandler(text_msg, editchallenge_name_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the new challenge name as text, or /cancel.",
                             EDITCHALLENGE_NAME,
+                            reply_markup=_nav_markup(
+                                back_cb="editchal:back", cancel_cb="editchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITCHALLENGE_DESCRIPTION: [
                     CallbackQueryHandler(
                         editchallenge_description_callback,
-                        pattern=r"^editchal:(cleardesc|back)$",
+                        pattern=r"^editchal:(cleardesc|back|cancel)$",
                     ),
                     MessageHandler(text_msg, editchallenge_description_text),
                     MessageHandler(
@@ -858,23 +1019,33 @@ def build_application(
                         _non_text_prompt(
                             "Please send the new challenge description as text (or 'none' to clear), or /cancel.",
                             EDITCHALLENGE_DESCRIPTION,
+                            reply_markup=_nav_markup(
+                                back_cb="editchal:back", cancel_cb="editchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITCHALLENGE_POINTS: [
+                    CallbackQueryHandler(
+                        editchallenge_substate_nav_callback,
+                        pattern=r"^editchal:(back|cancel)$",
+                    ),
                     MessageHandler(text_msg, editchallenge_points_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please enter the points as a positive number, or /cancel.",
                             EDITCHALLENGE_POINTS,
+                            reply_markup=_nav_markup(
+                                back_cb="editchal:back", cancel_cb="editchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITCHALLENGE_PHOTOS: [
                     CallbackQueryHandler(
                         editchallenge_photos_callback,
-                        pattern=r"^editchal:photos_done$",
+                        pattern=r"^editchal:(photos_done|back|cancel)$",
                     ),
                     CommandHandler(
                         ["done", "skip"],
@@ -889,36 +1060,48 @@ def build_application(
                         _non_text_prompt(
                             "Please send a picture (photo), or send /done when finished, or /cancel.",
                             EDITCHALLENGE_PHOTOS,
+                            reply_markup=_nav_markup(
+                                back_cb="editchal:back", cancel_cb="editchal:cancel"
+                            ),
                         ),
                     ),
                 ],
                 EDITCHALLENGE_DELETE_CONFIRM: [
                     CallbackQueryHandler(
                         editchallenge_delete_confirm_callback,
-                        pattern=r"^editchal:(delete_confirm|delete_back)$",
+                        pattern=r"^editchal:(delete_confirm|delete_back|cancel)$",
                     ),
                     MessageHandler(
                         MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
                         _non_text_prompt(
-                            "Please tap Confirm Delete 🗑️ or Back ⬅️ above, or /cancel.",
+                            "Please tap Confirm Delete 🗑️, Back ⬅️, or Cancel ❌ above, or /cancel.",
                             EDITCHALLENGE_DELETE_CONFIRM,
+                            reply_markup=_nav_markup(
+                                back_cb="editchal:delete_back",
+                                cancel_cb="editchal:cancel",
+                            ),
                         ),
                     ),
                 ],
                 CHALLENGE_REVIEW_REJECT_REASON: [
+                    CallbackQueryHandler(
+                        challenge_review_cancel_reason_callback,
+                        pattern=r"^creview:cancel_reason$",
+                    ),
                     MessageHandler(text_msg, challenge_review_reject_reason_text),
                     MessageHandler(
                         non_text_msg,
                         _non_text_prompt(
                             "Please send the rejection reason as text, or /cancel.",
                             CHALLENGE_REVIEW_REJECT_REASON,
+                            reply_markup=_nav_markup(cancel_cb="creview:cancel_reason"),
                         ),
                     ),
                 ],
                 ADDROUTESETTER_INPUT: [
                     CallbackQueryHandler(
                         addroutesetter_pick_callback,
-                        pattern=r"^rs:(add:[0-9]+|cancel)$",
+                        pattern=r"^rs:(add:[0-9]+|back|cancel)$",
                     ),
                     MessageHandler(text_msg, addroutesetter_text),
                     MessageHandler(
@@ -926,6 +1109,9 @@ def build_application(
                         _non_text_prompt(
                             "Please select a climber above or send a numeric Telegram ID, or /cancel.",
                             ADDROUTESETTER_INPUT,
+                            reply_markup=_nav_markup(
+                                back_cb="rs:back", cancel_cb="rs:cancel"
+                            ),
                         ),
                     ),
                 ],
@@ -1060,10 +1246,10 @@ def build_application(
                 logs_callback,
                 pattern=r"^logs:(filter:(all|climber|routesetter|admin):[0-9]+|export:(all|climber|routesetter|admin))$",
             ),
-            CallbackQueryHandler(gui_callback, pattern=r"^gui:"),
+            CallbackQueryHandler(gui_callback, pattern=r"^gui:(?!cancel_prompt$)"),
             CallbackQueryHandler(
                 stale_addroute_callback,
-                pattern=r"^(addroute|editroute|addchal|editchal|subchal|reg|editprof|rs):",
+                pattern=r"^(addroute|editroute|addchal|editchal|subchal|subroute|reg|editprof|rs):|^(review|creview):cancel_reason$|^gui:cancel_prompt$",
             ),
         ]
     )

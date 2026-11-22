@@ -19,22 +19,21 @@ from common import (
     MAX_TELEGRAM_MESSAGE_LENGTH,
     ROUTE_CATEGORIES,
     _admin_ids,
-    _admin_menu_keyboard,
+    _build_menu_page,
     _can_manage_routes,
     _clear_conversation_data,
-    _climber_menu_keyboard,
     _compute_competition_ranks,
     _is_admin,
     _is_registered,
     _is_routesetter,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _parse_positive_int,
-    _reply_chunked,
-    _routesetter_menu_keyboard,
+    _render_screen,
     _send_role_menus,
     _store,
-    _unregistered_menu_keyboard,
     _with_menu_button,
 )
 from handlers.challenges import (
@@ -90,10 +89,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "• /menu - Open the interactive GUI menus"
         )
         if is_admin:
-            text += "\n\n🛡️ You have Admin rights (Climber + Routesetter + Admin menus enabled)."
+            text += "\n\n🛡️ You have Admin rights (use the page tabs below to switch between Climber, Routesetter, and Admin menus)."
         elif is_setter:
-            text += "\n\n🔧 You have Routesetter rights (Climber + Routesetter menus enabled)."
-        primary_markup = _climber_menu_keyboard()
+            text += "\n\n🔧 You have Routesetter rights (use the page tabs below to switch between Climber and Routesetter menus)."
     else:
         text = (
             "🧗 Welcome to the ClimbX League at École Polytechnique!\n\n"
@@ -109,34 +107,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         if is_admin:
             text += (
-                "\n\n🛡️ You have Admin rights (Unregistered + Routesetter + Admin menus enabled). "
+                "\n\n🛡️ You have Admin rights (use the page tabs below to switch between Guest, Routesetter, and Admin menus). "
                 "Use /register if you also want to compete as a climber."
             )
         elif is_setter:
             text += (
-                "\n\n🔧 You have Routesetter rights (Unregistered + Routesetter menus enabled). "
+                "\n\n🔧 You have Routesetter rights (use the page tabs below to switch between Guest and Routesetter menus). "
                 "Use /register if you also want to compete as a climber."
             )
-        primary_markup = _unregistered_menu_keyboard()
 
-    await update.effective_message.reply_text(text, reply_markup=primary_markup)
-    if _can_manage_routes(update, context):
-        await update.effective_message.reply_text(
-            "🔧 Routesetter Menu — manage climbing routes & challenges:",
-            reply_markup=_routesetter_menu_keyboard(),
-        )
-    if is_admin:
-        await update.effective_message.reply_text(
-            "🛡️ Admin Menu — competition administration:",
-            reply_markup=_admin_menu_keyboard(),
-        )
+    _header, primary_markup, _idx = _build_menu_page(update, context, page=0)
+    await _render_screen(
+        update,
+        context,
+        text,
+        reply_markup=primary_markup,
+        track=True,
+        force_new=True,
+    )
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display the separated role-based GUI menus."""
+    """Display the paged role-based GUI menu."""
     if not update.effective_message:
         return
-    await _send_role_menus(update.effective_message, update, context)
+    await _send_role_menus(update.effective_message, update, context, page=0, force_new=True)
 
 
 async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -166,8 +161,12 @@ async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "full name or email address requires admin approval.\n\n"
         "💡 <i>Use /commands to see the list of all slash commands available for your role.</i>"
     )
-    await update.effective_message.reply_text(
-        text, parse_mode="HTML", reply_markup=_menu_button_markup()
+    await _render_screen(
+        update,
+        context,
+        text,
+        parse_mode="HTML",
+        reply_markup=_menu_button_markup(),
     )
 
 
@@ -240,8 +239,12 @@ async def commands_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "• /export - Export standings as CSV\n"
             "• <code>/broadcast &lt;message&gt;</code> - Send an announcement to all registered climbers"
         )
-    await update.effective_message.reply_text(
-        text, parse_mode="HTML", reply_markup=_menu_button_markup()
+    await _render_screen(
+        update,
+        context,
+        text,
+        parse_mode="HTML",
+        reply_markup=_menu_button_markup(),
     )
 
 
@@ -261,7 +264,9 @@ async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             else "You have Admin and Routesetter rights in ClimbX League. "
             "(You are not registered as a climber yet — use /register if you also want to compete.)"
         )
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"🛡️ Role: Admin{id_line}\n"
             f"{climber_note}\n\n"
             "Your capabilities include:\n"
@@ -283,7 +288,9 @@ async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             else "You have Routesetter rights in ClimbX League (no admin moderation rights). "
             "(You are not registered as a climber yet — use /register if you also want to compete.)"
         )
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"🔧 Role: Routesetter{id_line}\n"
             f"{climber_note}\n\n"
             "Your routesetter capabilities include:\n"
@@ -295,7 +302,9 @@ async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if is_registered:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"🧗 Role: Climber{id_line}\n"
             "You are a registered climber. You can view your profile with /profile, edit it with /editprofile, "
             "browse routes (/routes, /route) and challenges (/challenges, /challenge), submit proofs (/submit, /submitchallenge), "
@@ -305,7 +314,9 @@ async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"👤 Role: Unregistered{id_line}\n"
         "You are not registered in ClimbX League yet.\n\n"
         "You can currently:\n"
@@ -323,8 +334,8 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Cancel any active multi-step conversation."""
     _clear_conversation_data(context)
     if update.effective_message:
-        await update.effective_message.reply_text(
-            "Cancelled.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
         )
     return ConversationHandler.END
 
@@ -333,8 +344,11 @@ async def cancel_idle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     """Respond cleanly when /cancel is used outside an active conversation."""
     _clear_conversation_data(context)
     if update.effective_message:
-        await update.effective_message.reply_text(
-            "No active action to cancel.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "No active action to cancel.",
+            reply_markup=_menu_button_markup(),
         )
 
 
@@ -353,19 +367,25 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         )
         if is_admin:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "🛡️ Role: Admin (use /role to view admin & routesetter capabilities).\n\n"
                 "You are not registered as a climber yet. Use /register if you also want to join the league!",
                 reply_markup=register_markup,
             )
         elif is_setter:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "🔧 Role: Routesetter (use /role to view routesetter capabilities).\n\n"
                 "You are not registered as a climber yet. Use /register if you also want to join the league!",
                 reply_markup=register_markup,
             )
         else:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "You are not registered yet. Use /register to join the league!",
                 reply_markup=register_markup,
             )
@@ -430,8 +450,9 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             [[InlineKeyboardButton("✏️ Edit Profile", callback_data="gui:cmd:editprofile")]]
         )
     )
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=profile_markup,
     )
@@ -444,8 +465,8 @@ async def leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     store = _store(context)
     rows = store.leaderboard_detailed()
     if not rows:
-        await update.effective_message.reply_text(
-            "No scores yet.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "No scores yet.", reply_markup=_menu_button_markup()
         )
         return
 
@@ -477,8 +498,9 @@ async def leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if caller_summary:
         lines.append(caller_summary)
 
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_menu_button_markup(),
     )
@@ -489,13 +511,13 @@ async def export_results(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
 
-    await update.effective_message.reply_text(
-        "⏳ Generating standings export, please wait..."
+    await _render_screen(
+        update, context, "⏳ Generating standings export, please wait...", track=True
     )
 
     rows = _store(context).get_export_rows()
@@ -539,7 +561,9 @@ async def _run_broadcast_text(
 ) -> None:
     announcement = f"📢 ClimbX League Announcement\n\n{raw_text.strip()}"
     if len(announcement) > MAX_TELEGRAM_MESSAGE_LENGTH:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Announcement is too long ({len(announcement)}/{MAX_TELEGRAM_MESSAGE_LENGTH} chars).",
             reply_markup=_menu_button_markup(),
         )
@@ -547,7 +571,9 @@ async def _run_broadcast_text(
 
     students = _store(context).get_all_students()
     if not students:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No registered students to broadcast to.",
             reply_markup=_menu_button_markup(),
         )
@@ -589,9 +615,12 @@ async def _run_broadcast_text(
         "broadcast",
         details=f"Sent to {sent_count}/{len(students)} climbers: {preview}",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Announcement sent to {sent_count}/{len(students)} registered students.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
 
 
@@ -600,14 +629,14 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     parts = (update.effective_message.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await update.effective_message.reply_text(
-            "Usage: /broadcast <message>", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Usage: /broadcast <message>", reply_markup=_menu_button_markup()
         )
         return
     await _run_broadcast_text(update.effective_message, update, context, parts[1])
@@ -658,12 +687,12 @@ async def routesetters_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     text, markup = _format_routesetters_panel(context)
-    await _reply_chunked(update.effective_message, text, reply_markup=markup)
+    await _render_screen(update, context, text, reply_markup=markup)
 
 
 async def _grant_routesetter_role(
@@ -671,7 +700,9 @@ async def _grant_routesetter_role(
 ) -> None:
     store = _store(context)
     if target_id in _admin_ids():
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"User {target_id} is already an Admin (admins already have full routesetter permissions).",
             reply_markup=_menu_button_markup(),
         )
@@ -680,7 +711,9 @@ async def _grant_routesetter_role(
         target_id, added_by=update.effective_user.id if update.effective_user else None
     )
     if not added:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"User {target_id} is already a Routesetter.",
             reply_markup=_menu_button_markup(),
         )
@@ -695,9 +728,16 @@ async def _grant_routesetter_role(
         target_id=target_id,
         details=f"Granted routesetter role to {target_label}",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"✅ Granted Routesetter role to {target_label}.",
-        reply_markup=_menu_button_markup(),
+        reply_markup=_with_menu_button(
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔧 Routesetters", callback_data="gui:cmd:routesetters")]]
+            )
+        ),
+        track=False,
     )
     try:
         await context.bot.send_message(
@@ -713,16 +753,20 @@ async def _grant_routesetter_role(
 
 
 async def _revoke_routesetter_role(
-    message: Any, update: Update, context: ContextTypes.DEFAULT_TYPE, target_id: int
-) -> None:
+    message: Any,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target_id: int,
+    *,
+    render: bool = True,
+) -> tuple[bool, str]:
     store = _store(context)
     removed = store.remove_routesetter(target_id)
     if not removed:
-        await message.reply_text(
-            f"User {target_id} is not a Routesetter.",
-            reply_markup=_menu_button_markup(),
-        )
-        return
+        msg = f"User {target_id} is not a Routesetter."
+        if render:
+            await _render_screen(update, context, msg, reply_markup=_menu_button_markup())
+        return False, msg
 
     student = store.get_student(target_id)
     target_label = f"{student['full_name']} (ID {target_id})" if student else f"ID {target_id}"
@@ -734,10 +778,11 @@ async def _revoke_routesetter_role(
         target_id=target_id,
         details=f"Revoked routesetter role from {target_label}",
     )
-    await message.reply_text(
-        f"🗑️ Removed Routesetter role from {target_label}.",
-        reply_markup=_menu_button_markup(),
-    )
+    msg = f"🗑️ Removed Routesetter role from {target_label}."
+    if render:
+        await _render_screen(
+            update, context, msg, reply_markup=_menu_button_markup(), track=False
+        )
     try:
         await context.bot.send_message(
             chat_id=target_id,
@@ -746,6 +791,7 @@ async def _revoke_routesetter_role(
         )
     except Exception:
         LOGGER.debug("Could not notify user %s about removed routesetter role", target_id)
+    return True, msg
 
 
 async def addroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -753,8 +799,8 @@ async def addroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     target_id = (
@@ -763,8 +809,11 @@ async def addroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else None
     )
     if target_id is None:
-        await update.effective_message.reply_text(
-            "Usage: /addroutesetter <telegram_id>", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "Usage: /addroutesetter <telegram_id>",
+            reply_markup=_menu_button_markup(),
         )
         return
     await _grant_routesetter_role(update.effective_message, update, context, target_id)
@@ -775,8 +824,8 @@ async def removeroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TY
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     target_id = (
@@ -785,15 +834,18 @@ async def removeroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TY
         else None
     )
     if target_id is None:
-        await update.effective_message.reply_text(
-            "Usage: /removeroutesetter <telegram_id>", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "Usage: /removeroutesetter <telegram_id>",
+            reply_markup=_menu_button_markup(),
         )
         return
     await _revoke_routesetter_role(update.effective_message, update, context, target_id)
 
 
 async def _start_addroutesetter_flow(
-    message: Any, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     _clear_conversation_data(context)
     store = _store(context)
@@ -816,21 +868,21 @@ async def _start_addroutesetter_flow(
                 )
             ]
         )
-    kb.append([InlineKeyboardButton("Cancel ❌", callback_data="rs:cancel")])
+    kb.append(_nav_row(back_cb="rs:back", cancel_cb="rs:cancel"))
     prompt = (
         "🔧 Select a registered climber below to make them a Routesetter, "
         "or send any user's numeric Telegram ID (or /cancel):"
         if candidates
         else "🔧 Send the numeric Telegram ID of the user to grant the Routesetter role (or /cancel):"
     )
-    await message.reply_text(prompt, reply_markup=InlineKeyboardMarkup(kb))
+    await _render_screen(update, context, prompt, reply_markup=InlineKeyboardMarkup(kb))
     return ADDROUTESETTER_INPUT
 
 
 async def addroutesetter_pick_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle picking a candidate climber or cancelling during ADDROUTESETTER_INPUT."""
+    """Handle picking a candidate climber, going back, or cancelling during ADDROUTESETTER_INPUT."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -838,14 +890,18 @@ async def addroutesetter_pick_callback(
         await query.answer("Admin access required.", show_alert=True)
         return ConversationHandler.END
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    if data == "rs:back":
+        _clear_conversation_data(context)
+        await query.answer()
+        text, markup = _format_routesetters_panel(context)
+        await _render_screen(update, context, text, reply_markup=markup)
+        return ConversationHandler.END
     if data == "rs:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
     parts = data.split(":")
     target_id = _parse_positive_int(parts[2]) if len(parts) == 3 and parts[1] == "add" else None
@@ -866,14 +922,17 @@ async def addroutesetter_text(
         return ConversationHandler.END
     if not _is_admin(update):
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
     target_id = _parse_positive_int(update.effective_message.text or "")
     if target_id is None:
-        await update.effective_message.reply_text(
-            "Please enter a valid numeric Telegram ID (e.g. 123456789), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid numeric Telegram ID (e.g. 123456789), or /cancel.",
+            reply_markup=_nav_markup(back_cb="rs:back", cancel_cb="rs:cancel"),
         )
         return ADDROUTESETTER_INPUT
     _clear_conversation_data(context)
@@ -895,13 +954,12 @@ async def routesetter_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if target_id is None:
             await query.answer("Invalid user ID.", show_alert=True)
             return
-        await query.answer()
-        await _revoke_routesetter_role(query.message, update, context, target_id)
-        try:
-            text, markup = _format_routesetters_panel(context)
-            await query.edit_message_text(text, reply_markup=markup)
-        except Exception:
-            pass
+        _ok, status_msg = await _revoke_routesetter_role(
+            query.message, update, context, target_id, render=False
+        )
+        await query.answer(status_msg[:180])
+        text, markup = _format_routesetters_panel(context)
+        await _render_screen(update, context, f"{status_msg}\n\n{text}", reply_markup=markup)
         return
     await query.answer()
 
@@ -1009,8 +1067,8 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     role_filter = "all"
@@ -1033,7 +1091,9 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             parsed_uid = _parse_positive_int(arg)
             if parsed_uid is None:
-                await update.effective_message.reply_text(
+                await _render_screen(
+                    update,
+                    context,
                     "Usage: /logs [all|climber|routesetter|admin|<telegram_id>]",
                     reply_markup=_menu_button_markup(),
                 )
@@ -1043,7 +1103,7 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text, markup = _format_logs_page(
         _store(context), role_filter=role_filter, page=0, actor_id=actor_id
     )
-    await _reply_chunked(update.effective_message, text, reply_markup=markup)
+    await _render_screen(update, context, text, reply_markup=markup)
 
 
 async def logs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1068,10 +1128,7 @@ async def logs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         page = int(parts[3])
         await query.answer()
         text, markup = _format_logs_page(store, role_filter=role_filter, page=page)
-        try:
-            await query.edit_message_text(text, reply_markup=markup)
-        except Exception:
-            await query.message.reply_text(text, reply_markup=markup)
+        await _render_screen(update, context, text, reply_markup=markup)
         return
 
     if len(parts) == 3 and parts[0] == "logs" and parts[1] == "export":
@@ -1138,14 +1195,14 @@ async def gui_conversation_entry_callback(
         await query.answer()
         _clear_conversation_data(context)
         return await prompt_open_routes_for_submit(
-            query.message, _store(context), update.effective_user.id
+            update, context, update.effective_user.id
         )
 
     if data == "gui:cmd:submitchallenge":
         await query.answer()
         _clear_conversation_data(context)
         return await prompt_open_challenges_for_submit(
-            query.message, _store(context), update.effective_user.id
+            update, context, update.effective_user.id
         )
 
     if data == "gui:cmd:addroute":
@@ -1153,35 +1210,35 @@ async def gui_conversation_entry_callback(
             await query.answer("Routesetter or admin access required.", show_alert=True)
             return ConversationHandler.END
         await query.answer()
-        return await _start_interactive_addroute(query.message, context, None)
+        return await _start_interactive_addroute(update, context, None)
 
     if data == "gui:cmd:editroute":
         if not _can_manage_routes(update, context):
             await query.answer("Routesetter or admin access required.", show_alert=True)
             return ConversationHandler.END
         await query.answer()
-        return await start_editroute_picker(query.message, context)
+        return await start_editroute_picker(update, context)
 
     if data == "gui:cmd:addchallenge":
         if not _can_manage_routes(update, context):
             await query.answer("Routesetter or admin access required.", show_alert=True)
             return ConversationHandler.END
         await query.answer()
-        return await _start_interactive_addchallenge(query.message, context, None)
+        return await _start_interactive_addchallenge(update, context, None)
 
     if data == "gui:cmd:editchallenge":
         if not _can_manage_routes(update, context):
             await query.answer("Routesetter or admin access required.", show_alert=True)
             return ConversationHandler.END
         await query.answer()
-        return await start_editchallenge_picker(query.message, context)
+        return await start_editchallenge_picker(update, context)
 
     if data == "gui:cmd:addroutesetter":
         if not _is_admin(update):
             await query.answer("Admin access required.", show_alert=True)
             return ConversationHandler.END
         await query.answer()
-        return await _start_addroutesetter_flow(query.message, context)
+        return await _start_addroutesetter_flow(update, context)
 
     if data == "gui:cmd:broadcast":
         if not _is_admin(update):
@@ -1190,11 +1247,29 @@ async def gui_conversation_entry_callback(
         await query.answer()
         _clear_conversation_data(context)
         context.user_data["gui_action"] = "broadcast"
-        await query.message.reply_text(
-            "📢 Type the announcement message to broadcast to all registered climbers (or /cancel):"
+        await _render_screen(
+            update,
+            context,
+            "📢 Type the announcement message to broadcast to all registered climbers (or /cancel):",
+            reply_markup=_nav_markup(cancel_cb="gui:cancel_prompt"),
         )
         return GUI_PROMPT_INPUT
 
+    return ConversationHandler.END
+
+
+async def gui_cancel_prompt_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Cancel a GUI single-turn prompt (such as broadcast) via inline button."""
+    query = update.callback_query
+    if not query or not query.message:
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    await query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
     return ConversationHandler.END
 
 
@@ -1210,13 +1285,16 @@ async def gui_prompt_input_text(
     if action == "broadcast":
         if not _is_admin(update):
             _clear_conversation_data(context)
-            await update.effective_message.reply_text(
-                "Admin access required.", reply_markup=_menu_button_markup()
+            await _render_screen(
+                update, context, "Admin access required.", reply_markup=_menu_button_markup()
             )
             return ConversationHandler.END
         if not text:
-            await update.effective_message.reply_text(
-                "Please enter a non-empty broadcast message, or /cancel."
+            await _render_screen(
+                update,
+                context,
+                "Please enter a non-empty broadcast message, or /cancel.",
+                reply_markup=_nav_markup(cancel_cb="gui:cancel_prompt"),
             )
             return GUI_PROMPT_INPUT
         _clear_conversation_data(context)
@@ -1228,7 +1306,7 @@ async def gui_prompt_input_text(
 
 
 async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle '📋 Open Menu' button clicks and GUI command/picker callbacks."""
+    """Handle '📋 Open Menu' button clicks, paged menu tabs, and GUI command/picker callbacks."""
     query = update.callback_query
     if not query or not query.message or not update.effective_user:
         return
@@ -1243,6 +1321,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     parts = data.split(":")
+    if len(parts) == 3 and parts[0] == "gui" and parts[1] == "menu":
+        if not parts[2].isascii() or not parts[2].isdigit():
+            await query.answer("Invalid menu page.", show_alert=True)
+            return
+        requested_page = int(parts[2])
+        await query.answer()
+        await _send_role_menus(query.message, update, context, page=requested_page)
+        return
+
     if len(parts) < 3 or parts[0] != "gui":
         await query.answer()
         return
@@ -1266,7 +1353,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             details=msg,
         )
         await query.answer("Submission withdrawn.")
-        await query.message.reply_text(msg, reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, msg, reply_markup=_menu_button_markup(), track=False
+        )
         return
 
     if sub_action == "withdraw_challenge":
@@ -1287,7 +1376,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             details=msg,
         )
         await query.answer("Challenge submission withdrawn.")
-        await query.message.reply_text(msg, reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, msg, reply_markup=_menu_button_markup(), track=False
+        )
         return
 
     if sub_action == "viewsub":
@@ -1343,7 +1434,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await query.answer()
             info = store.get_student_profile(user_id)
             if not info:
-                await query.message.reply_text(
+                await _render_screen(
+                    update,
+                    context,
                     "Please register first with /register.",
                     reply_markup=_menu_button_markup(),
                 )
@@ -1351,7 +1444,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pend_routes = info["pending_routes"]
             pend_chals = info.get("pending_challenges", [])
             if not pend_routes and not pend_chals:
-                await query.message.reply_text(
+                await _render_screen(
+                    update,
+                    context,
                     "You have no pending submissions to withdraw.",
                     reply_markup=_menu_button_markup(),
                 )
@@ -1377,7 +1472,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 ]
             )
             kb.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
-            await query.message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "Select a pending submission to withdraw:",
                 reply_markup=InlineKeyboardMarkup(kb),
             )
@@ -1410,7 +1507,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             subs = store.all_submissions(status_filter="all")
             csubs = store.all_challenge_submissions(status_filter="all")
             if not subs and not csubs:
-                await query.message.reply_text(
+                await _render_screen(
+                    update,
+                    context,
                     "No submissions found.",
                     reply_markup=_menu_button_markup(),
                 )
@@ -1436,7 +1535,9 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 ]
             )
             kb.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
-            await query.message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "🔎 Select a route or challenge submission to view its proof & review card:",
                 reply_markup=InlineKeyboardMarkup(kb),
             )

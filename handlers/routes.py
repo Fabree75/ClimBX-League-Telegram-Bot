@@ -43,8 +43,11 @@ from common import (
     _is_admin,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _parse_positive_int,
-    _reply_chunked,
+    _prepare_media_reply,
+    _render_screen,
     _sanitize_single_line,
     _store,
     normalize_route_category,
@@ -82,7 +85,9 @@ async def routes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         raw_cat = " ".join(args)
         category_filter = normalize_route_category(raw_cat)
         if category_filter is None:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 f"Unknown category '{raw_cat}'. Available categories: {', '.join(ROUTE_CATEGORIES)}.",
                 reply_markup=_menu_button_markup(),
             )
@@ -92,12 +97,16 @@ async def routes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     available = store.list_routes(active_only=not show_all, category=category_filter)
     if not available:
         if category_filter:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 f"No routes found in category '{category_filter}'.",
                 reply_markup=_menu_button_markup(),
             )
         else:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "No routes have been published yet.",
                 reply_markup=_menu_button_markup(),
             )
@@ -187,8 +196,9 @@ async def routes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
 
     lines.append("Tip: Use /route <id> for full details & pictures, or /routes <category> to filter.")
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_menu_button_markup(),
     )
@@ -304,11 +314,18 @@ def _format_route_details_text(
 
 
 async def _send_route_details(
-    message: Any, store: LeagueStore, route_id: int, user_id: Optional[int]
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Any,
+    store: LeagueStore,
+    route_id: int,
+    user_id: Optional[int],
 ) -> None:
     details = store.get_route_details(route_id, telegram_id=user_id)
     if details is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Route #{route_id} not found.",
             reply_markup=_menu_button_markup(),
         )
@@ -317,11 +334,12 @@ async def _send_route_details(
     info_text = _format_route_details_text(details, store=store, user_id=user_id)
     photos = details["photos"]
     if not photos:
-        await _reply_chunked(
-            message, info_text, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, info_text, reply_markup=_menu_button_markup()
         )
         return
 
+    await _prepare_media_reply(update, context)
     try:
         if len(photos) == 1:
             photo = photos[0]
@@ -348,15 +366,25 @@ async def _send_route_details(
                         await message.reply_document(document=item["file_id"])
                     else:
                         await message.reply_photo(photo=item["file_id"])
-        await _reply_chunked(
-            message, info_text, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            info_text,
+            reply_markup=_menu_button_markup(),
+            track=True,
+            delete_previous=False,
+            force_new=True,
         )
     except Exception:
         LOGGER.warning("Failed to send pictures for route %s", route_id)
-        await _reply_chunked(
-            message,
+        await _render_screen(
+            update,
+            context,
             f"{info_text}\n\n⚠️ Could not load route picture(s).",
             reply_markup=_menu_button_markup(),
+            track=True,
+            delete_previous=False,
+            force_new=True,
         )
 
 
@@ -368,7 +396,9 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not context.args:
         active_routes = store.list_routes(active_only=True)
         if not active_routes:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "No active routes have been published yet.",
                 reply_markup=_menu_button_markup(),
             )
@@ -385,7 +415,9 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             for r in active_routes[:25]
         ]
         keyboard.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Select a route to view its full info & pictures (or use /route <route_id>):",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -393,14 +425,18 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     route_id = _parse_positive_int(context.args[0], strip_hash=True)
     if route_id is None or len(context.args) > 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /route <route_id>",
             reply_markup=_menu_button_markup(),
         )
         return
 
     user_id = update.effective_user.id if update.effective_user else None
-    await _send_route_details(update.effective_message, store, route_id, user_id)
+    await _send_route_details(
+        update, context, update.effective_message, store, route_id, user_id
+    )
 
 
 async def route_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -420,7 +456,9 @@ async def route_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     if query.message:
         user_id = update.effective_user.id if update.effective_user else None
-        await _send_route_details(query.message, _store(context), route_id, user_id)
+        await _send_route_details(
+            update, context, query.message, _store(context), route_id, user_id
+        )
 
 
 def _parse_addroute_args(raw_args: str) -> Optional[tuple[str, int, Optional[str]]]:
@@ -499,12 +537,8 @@ def _addroute_photos_keyboard(
             else "🔶 Set Zone Points"
         )
         rows.append([InlineKeyboardButton(zone_label, callback_data="addroute:setzone")])
-    rows.append(
-        [
-            InlineKeyboardButton(done_label, callback_data="addroute:done"),
-            InlineKeyboardButton("Cancel ❌", callback_data="addroute:cancel"),
-        ]
-    )
+    rows.append([InlineKeyboardButton(done_label, callback_data="addroute:done")])
+    rows.append(_nav_row(back_cb="addroute:back", cancel_cb="addroute:cancel"))
     return InlineKeyboardMarkup(rows)
 
 
@@ -518,7 +552,16 @@ def _addroute_duration_keyboard() -> InlineKeyboardMarkup:
                 ),
                 InlineKeyboardButton("♾️ Permanent", callback_data="addroute:dur:permanent"),
             ],
-            [InlineKeyboardButton("Cancel ❌", callback_data="addroute:cancel")],
+            _nav_row(back_cb="addroute:back", cancel_cb="addroute:cancel"),
+        ]
+    )
+
+
+def _addroute_zone_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Skip Zone ➡️", callback_data="addroute:skipzone")],
+            _nav_row(back_cb="addroute:back", cancel_cb="addroute:cancel"),
         ]
     )
 
@@ -548,19 +591,83 @@ def _format_published_message(
     return f"Route #{route_id} published ({', '.join(details)})."
 
 
+async def _prompt_addroute_category(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, prefix: str = ""
+) -> int:
+    current = context.user_data.get("addroute_category")
+    cur_note = f"\nCurrent category: {current}" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"{prefix}📍 Where is this route located?{cur_note}\n"
+        "Choose a category below (or type one: Arkose, ENSTA gym, Pan, Outdoors), or /cancel:",
+        reply_markup=_addroute_category_keyboard(),
+    )
+    return ADDROUTE_CATEGORY
+
+
+async def _prompt_addroute_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    category = context.user_data.get("addroute_category") or "Uncategorized"
+    current = context.user_data.get("addroute_name")
+    cur_note = f" (current: '{current}')" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"📍 Category: {category}\nWhat is the route name?{cur_note} (or /cancel)",
+        reply_markup=_nav_markup(back_cb="addroute:back", cancel_cb="addroute:cancel"),
+    )
+    return ADDROUTE_NAME
+
+
+async def _prompt_addroute_points(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    name = context.user_data.get("addroute_name") or "this route"
+    current = context.user_data.get("addroute_points")
+    cur_note = f" (current: {current})" if current is not None else ""
+    await _render_screen(
+        update,
+        context,
+        f"How many points is '{name}' worth?{cur_note} (positive integer, or /cancel)",
+        reply_markup=_nav_markup(back_cb="addroute:back", cancel_cb="addroute:cancel"),
+    )
+    return ADDROUTE_POINTS
+
+
+async def _prompt_addroute_duration(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    name = context.user_data.get("addroute_name") or "this route"
+    cur_note = ""
+    if "addroute_active_days" in context.user_data:
+        cur_days = context.user_data["addroute_active_days"]
+        cur_note = (
+            "\nCurrent: Permanent"
+            if cur_days is None
+            else f"\nCurrent: {cur_days} {'day' if cur_days == 1 else 'days'}"
+        )
+    await _render_screen(
+        update,
+        context,
+        f"⏱️ How long should '{name}' stay active before automatically deactivating?{cur_note}\n"
+        f"Enter a number of days (e.g. 14), tap Default ({DEFAULT_ROUTE_ACTIVE_DAYS} days) or Permanent below, or /cancel:",
+        reply_markup=_addroute_duration_keyboard(),
+    )
+    return ADDROUTE_DURATION
+
+
 async def _start_interactive_addroute(
-    message: Any, context: ContextTypes.DEFAULT_TYPE, initial_photo: Optional[tuple[str, str]]
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    initial_photo: Optional[tuple[str, str]],
 ) -> int:
     _clear_conversation_data(context)
     photos = [initial_photo] if initial_photo is not None else []
     context.user_data["addroute_photos"] = photos
     prefix = "📸 Initial picture saved.\n\n" if photos else ""
-    await message.reply_text(
-        f"{prefix}📍 Where is this route located?\n"
-        "Choose a category below (or type one: Arkose, ENSTA gym, Pan, Outdoors), or /cancel:",
-        reply_markup=_addroute_category_keyboard(),
-    )
-    return ADDROUTE_CATEGORY
+    return await _prompt_addroute_category(update, context, prefix=prefix)
 
 
 async def add_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -568,7 +675,9 @@ async def add_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.effective_message:
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
@@ -576,12 +685,12 @@ async def add_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     raw_args = " ".join(context.args) if context.args else ""
     if not raw_args:
-        return await _start_interactive_addroute(update.effective_message, context, None)
+        return await _start_interactive_addroute(update, context, None)
 
     parsed = _parse_addroute_args(raw_args)
     if parsed is None:
-        await update.effective_message.reply_text(
-            _ADDROUTE_USAGE, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, _ADDROUTE_USAGE, reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
@@ -607,11 +716,14 @@ async def add_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         + (f", {category}" if category else "")
         + f", {DEFAULT_ROUTE_ACTIVE_DAYS} days)",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_published_message(
             route_id, category, points, 0, active_days=DEFAULT_ROUTE_ACTIVE_DAYS
         ),
         reply_markup=_post_addroute_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -627,7 +739,9 @@ async def add_route_caption_entry(update: Update, context: ContextTypes.DEFAULT_
         return ConversationHandler.END
 
     if not _can_manage_routes(update, context):
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
@@ -635,7 +749,9 @@ async def add_route_caption_entry(update: Update, context: ContextTypes.DEFAULT_
 
     photo_info = _extract_photo_info(message)
     if photo_info is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please attach a valid image/photo.",
             reply_markup=_menu_button_markup(),
         )
@@ -644,12 +760,12 @@ async def add_route_caption_entry(update: Update, context: ContextTypes.DEFAULT_
 
     raw_args = parsed_cmd[1].strip()
     if not raw_args:
-        return await _start_interactive_addroute(message, context, (media_type, file_id))
+        return await _start_interactive_addroute(update, context, (media_type, file_id))
 
     parsed = _parse_addroute_args(raw_args)
     if parsed is None:
-        await message.reply_text(
-            _ADDROUTE_USAGE, reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, _ADDROUTE_USAGE, reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
@@ -676,11 +792,14 @@ async def add_route_caption_entry(update: Update, context: ContextTypes.DEFAULT_
         + (f", {category}" if category else "")
         + f", {DEFAULT_ROUTE_ACTIVE_DAYS} days, 1 photo)",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_published_message(
             route_id, category, points, 1, active_days=DEFAULT_ROUTE_ACTIVE_DAYS
         ),
         reply_markup=_post_addroute_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -690,37 +809,31 @@ async def _cancel_addroute_callback(
 ) -> int:
     _clear_conversation_data(context)
     await query.answer("Cancelled.")
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    if query.message:
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
     return ConversationHandler.END
 
 
 async def _select_addroute_category(
-    message: Any, context: ContextTypes.DEFAULT_TYPE, category: str
+    update: Update, context: ContextTypes.DEFAULT_TYPE, category: str
 ) -> int:
     context.user_data["addroute_category"] = category
-    if message:
-        await message.reply_text(
-            f"📍 Category: {category}\nWhat is the route name? (or /cancel)"
-        )
-    return ADDROUTE_NAME
+    return await _prompt_addroute_name(update, context)
 
 
 async def _enter_addroute_photos_step(
-    message: Any, context: ContextTypes.DEFAULT_TYPE, prompt: str
+    update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str
 ) -> int:
     photos = context.user_data.get("addroute_photos") or []
     z_val = context.user_data.get("addroute_zone_points")
     points = int(context.user_data.get("addroute_points") or 0)
-    if message:
-        await message.reply_text(
-            prompt,
-            reply_markup=_addroute_photos_keyboard(len(photos), z_val, points),
-        )
+    await _render_screen(
+        update,
+        context,
+        prompt,
+        reply_markup=_addroute_photos_keyboard(len(photos), z_val, points),
+    )
     return ADDROUTE_PHOTOS
 
 
@@ -749,11 +862,7 @@ async def addroute_category_callback(update: Update, context: ContextTypes.DEFAU
         return ADDROUTE_CATEGORY
 
     await query.answer(f"Selected {category}")
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    return await _select_addroute_category(query.message, context, category)
+    return await _select_addroute_category(update, context, category)
 
 
 async def addroute_category_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -770,12 +879,33 @@ async def addroute_category_text(update: Update, context: ContextTypes.DEFAULT_T
         category = normalize_route_category(raw)
 
     if category is None:
-        await update.effective_message.reply_text(
-            f"Please choose one of: {', '.join(ROUTE_CATEGORIES)} (or tap a button above), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            f"Please choose one of: {', '.join(ROUTE_CATEGORIES)} (or tap a button below), or /cancel.",
+            reply_markup=_addroute_category_keyboard(),
         )
         return ADDROUTE_CATEGORY
 
-    return await _select_addroute_category(update.effective_message, context, category)
+    return await _select_addroute_category(update, context, category)
+
+
+async def addroute_name_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle Back or Cancel buttons during ADDROUTE_NAME."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "addroute:cancel":
+        return await _cancel_addroute_callback(query, update, context)
+    if data == "addroute:back":
+        await query.answer()
+        return await _prompt_addroute_category(update, context)
+    await query.answer("Invalid action.", show_alert=True)
+    return ADDROUTE_NAME
 
 
 async def addroute_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -784,17 +914,39 @@ async def addroute_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ConversationHandler.END
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text("Please enter a valid route name, or /cancel.")
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid route name, or /cancel.",
+            reply_markup=_nav_markup(back_cb="addroute:back", cancel_cb="addroute:cancel"),
+        )
         return ADDROUTE_NAME
     context.user_data["addroute_name"] = name
-    await update.effective_message.reply_text(
-        f"How many points is '{name}' worth? (positive integer, or /cancel)"
-    )
+    return await _prompt_addroute_points(update, context)
+
+
+async def addroute_points_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel buttons during ADDROUTE_POINTS."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "addroute:cancel":
+        return await _cancel_addroute_callback(query, update, context)
+    if data == "addroute:back":
+        await query.answer()
+        return await _prompt_addroute_name(update, context)
+    await query.answer("Invalid action.", show_alert=True)
     return ADDROUTE_POINTS
 
 
 async def _enter_addroute_photos_from_duration(
-    message: Any, context: ContextTypes.DEFAULT_TYPE, duration_note: str
+    update: Update, context: ContextTypes.DEFAULT_TYPE, duration_note: str
 ) -> int:
     points = int(context.user_data.get("addroute_points") or 0)
     existing_photos = context.user_data.setdefault("addroute_photos", [])
@@ -822,7 +974,7 @@ async def _enter_addroute_photos_from_duration(
             "When finished, tap Publish Route ✅ (or send /done, or /skip for no pictures)."
         )
     prompt = f"{duration_note}\n\n{body}" if duration_note else body
-    return await _enter_addroute_photos_step(message, context, prompt)
+    return await _enter_addroute_photos_step(update, context, prompt)
 
 
 async def addroute_points(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -831,27 +983,29 @@ async def addroute_points(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return ConversationHandler.END
     points = _parse_positive_int(update.effective_message.text or "")
     if points is None:
-        await update.effective_message.reply_text(
-            "Please enter a valid positive whole number for points (e.g. 20), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid positive whole number for points (e.g. 20), or /cancel.",
+            reply_markup=_nav_markup(back_cb="addroute:back", cancel_cb="addroute:cancel"),
         )
         return ADDROUTE_POINTS
 
     context.user_data["addroute_points"] = points
     if points <= 1:
         context.user_data["addroute_zone_points"] = None
-    name = context.user_data.get("addroute_name", "this route")
-    await update.effective_message.reply_text(
-        f"⏱️ How long should '{name}' stay active before automatically deactivating?\n"
-        f"Enter a number of days (e.g. 14), tap Default ({DEFAULT_ROUTE_ACTIVE_DAYS} days) or Permanent below, or /cancel:",
-        reply_markup=_addroute_duration_keyboard(),
-    )
-    return ADDROUTE_DURATION
+    elif (
+        context.user_data.get("addroute_zone_points") is not None
+        and int(context.user_data["addroute_zone_points"]) >= points
+    ):
+        context.user_data["addroute_zone_points"] = None
+    return await _prompt_addroute_duration(update, context)
 
 
 async def addroute_duration_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle Default / Permanent / Cancel buttons in ADDROUTE_DURATION."""
+    """Handle Default / Permanent / Back / Cancel buttons in ADDROUTE_DURATION."""
     query = update.callback_query
     if not query:
         return ConversationHandler.END
@@ -862,17 +1016,15 @@ async def addroute_duration_callback(
     data = query.data or ""
     if data == "addroute:cancel":
         return await _cancel_addroute_callback(query, update, context)
-
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    if data == "addroute:back":
+        await query.answer()
+        return await _prompt_addroute_points(update, context)
 
     if data == "addroute:dur:default":
         context.user_data["addroute_active_days"] = DEFAULT_ROUTE_ACTIVE_DAYS
         await query.answer(f"Active for {DEFAULT_ROUTE_ACTIVE_DAYS} days")
         return await _enter_addroute_photos_from_duration(
-            query.message,
+            update,
             context,
             f"⏱️ Active time set to {DEFAULT_ROUTE_ACTIVE_DAYS} days (default).",
         )
@@ -881,7 +1033,7 @@ async def addroute_duration_callback(
         context.user_data["addroute_active_days"] = None
         await query.answer("Set to Permanent")
         return await _enter_addroute_photos_from_duration(
-            query.message,
+            update,
             context,
             "♾️ Active time set to Permanent (never auto-deactivates).",
         )
@@ -900,30 +1052,33 @@ async def addroute_duration_text(
     if raw in {"default", "skip"}:
         context.user_data["addroute_active_days"] = DEFAULT_ROUTE_ACTIVE_DAYS
         return await _enter_addroute_photos_from_duration(
-            update.effective_message,
+            update,
             context,
             f"⏱️ Active time set to {DEFAULT_ROUTE_ACTIVE_DAYS} days (default).",
         )
     if raw in {"permanent", "perm", "forever", "none", "infinite", "inf"}:
         context.user_data["addroute_active_days"] = None
         return await _enter_addroute_photos_from_duration(
-            update.effective_message,
+            update,
             context,
             "♾️ Active time set to Permanent (never auto-deactivates).",
         )
 
     days = _parse_positive_int(raw)
     if days is None or days > MAX_ROUTE_ACTIVE_DAYS:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Please enter a valid number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
-            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), 'permanent', or tap a button above (or /cancel)."
+            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), 'permanent', or tap a button below (or /cancel).",
+            reply_markup=_addroute_duration_keyboard(),
         )
         return ADDROUTE_DURATION
 
     context.user_data["addroute_active_days"] = days
     day_word = "day" if days == 1 else "days"
     return await _enter_addroute_photos_from_duration(
-        update.effective_message,
+        update,
         context,
         f"⏱️ Active time set to {days} {day_word}.",
     )
@@ -937,7 +1092,7 @@ async def addroute_duration_skip(
         return ConversationHandler.END
     context.user_data["addroute_active_days"] = DEFAULT_ROUTE_ACTIVE_DAYS
     return await _enter_addroute_photos_from_duration(
-        update.effective_message,
+        update,
         context,
         f"⏱️ Active time set to {DEFAULT_ROUTE_ACTIVE_DAYS} days (default).",
     )
@@ -951,7 +1106,7 @@ async def addroute_zone_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if points <= 1:
         context.user_data["addroute_zone_points"] = None
         return await _enter_addroute_photos_step(
-            update.effective_message,
+            update,
             context,
             "Routes worth 1 point cannot have partial zone points.\n"
             "Send route picture(s), or tap Publish Route ✅ (or send /done):",
@@ -964,35 +1119,37 @@ async def addroute_zone_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     else:
         zone_pts = _parse_positive_int(raw)
         if zone_pts is None or zone_pts >= points:
-            await update.effective_message.reply_text(
-                f"Please enter a positive integer strictly less than {points} (1 to {points - 1}, or 'none' to skip), or /cancel."
+            await _render_screen(
+                update,
+                context,
+                f"Please enter a positive integer strictly less than {points} (1 to {points - 1}, or 'none' to skip), or /cancel.",
+                reply_markup=_addroute_zone_keyboard(),
             )
             return ADDROUTE_ZONE
         context.user_data["addroute_zone_points"] = zone_pts
         zone_msg = f"🔶 Zone points set to {zone_pts} pts."
 
     return await _enter_addroute_photos_step(
-        update.effective_message,
+        update,
         context,
         f"{zone_msg}\nSend route picture(s), or tap Publish Route ✅ (or send /done):",
     )
 
 
 async def addroute_zone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Skip zone configuration via inline button and return to /addroute photos step."""
+    """Handle Skip Zone, Back, or Cancel inline buttons during ADDROUTE_ZONE."""
     query = update.callback_query
     if not query:
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
         await query.answer("Routesetter or admin access required.", show_alert=True)
         return ConversationHandler.END
+    data = query.data or ""
+    if data == "addroute:cancel":
+        return await _cancel_addroute_callback(query, update, context)
     await query.answer()
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
     return await _enter_addroute_photos_step(
-        query.message,
+        update,
         context,
         "📸 Send route picture(s), or tap Publish Route ✅ (or send /done):",
     )
@@ -1003,7 +1160,7 @@ async def addroute_zone_skip(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not update.effective_message:
         return ConversationHandler.END
     return await _enter_addroute_photos_step(
-        update.effective_message,
+        update,
         context,
         "Skipped zone points.\n📸 Send route picture(s), or tap Publish Route ✅ (or send /done):",
     )
@@ -1015,13 +1172,16 @@ async def addroute_zone_non_text(update: Update, context: ContextTypes.DEFAULT_T
         points = int(context.user_data.get("addroute_points") or 0)
         if points <= 1:
             return await _enter_addroute_photos_step(
-                update.effective_message,
+                update,
                 context,
                 "Routes worth 1 point cannot have partial zone points.\n"
                 "Send route picture(s), or tap Publish Route ✅ (or send /done):",
             )
-        await update.effective_message.reply_text(
-            f"Please enter a whole number between 1 and {points - 1} (or 'none' / /skip), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            f"Please enter a whole number between 1 and {points - 1} (or 'none' / /skip), or /cancel.",
+            reply_markup=_addroute_zone_keyboard(),
         )
     return ADDROUTE_ZONE
 
@@ -1032,17 +1192,27 @@ async def addroute_receive_photo(update: Update, context: ContextTypes.DEFAULT_T
         return ConversationHandler.END
     photo_info = _extract_photo_info(update.effective_message)
     if photo_info is None:
-        await update.effective_message.reply_text(
-            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel."
+        return await _enter_addroute_photos_step(
+            update,
+            context,
+            "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
         )
-        return ADDROUTE_PHOTOS
     file_id, media_type = photo_info
     photos: list[tuple[str, str]] = context.user_data.setdefault("addroute_photos", [])
     photos.append((media_type, file_id))
     return await _enter_addroute_photos_step(
-        update.effective_message,
+        update,
         context,
         f"📸 Picture #{len(photos)} added. Send another picture, or send /done (or tap Publish Route ✅) to publish.",
+    )
+
+
+async def addroute_photos_non_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Prompt for valid route picture while preserving Publish/Back/Cancel buttons."""
+    return await _enter_addroute_photos_step(
+        update,
+        context,
+        "Please send a picture (photo), or send /done (or /skip) to publish, or /cancel.",
     )
 
 
@@ -1063,7 +1233,9 @@ async def _finalize_addroute(
     _clear_conversation_data(context)
 
     if not name or points is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Route creation session expired. Please run /addroute again.",
             reply_markup=_menu_button_markup(),
         )
@@ -1095,7 +1267,9 @@ async def _finalize_addroute(
         + (f", zone {z_int}" if z_int else "")
         + f", {dur_label}, {len(photos)} photos)",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_published_message(
             route_id,
             category,
@@ -1105,6 +1279,7 @@ async def _finalize_addroute(
             active_days=active_days,
         ),
         reply_markup=_post_addroute_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -1117,7 +1292,7 @@ async def addroute_photos_done(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def addroute_photos_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Handle Set Zone Points, Publish Route, or Cancel buttons in /addroute."""
+    """Handle Set Zone Points, Back, Publish Route, or Cancel buttons in /addroute."""
     query = update.callback_query
     if not query:
         return ConversationHandler.END
@@ -1129,6 +1304,10 @@ async def addroute_photos_callback(update: Update, context: ContextTypes.DEFAULT
     if data == "addroute:cancel":
         return await _cancel_addroute_callback(query, update, context)
 
+    if data == "addroute:back":
+        await query.answer()
+        return await _prompt_addroute_duration(update, context)
+
     if data == "addroute:setzone":
         points = int(context.user_data.get("addroute_points") or 0)
         if points <= 1:
@@ -1138,26 +1317,17 @@ async def addroute_photos_callback(update: Update, context: ContextTypes.DEFAULT
             )
             return ADDROUTE_PHOTOS
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        if query.message:
-            await query.message.reply_text(
-                f"🔶 How many partial (Zone) points should this route award? "
-                f"(Enter 1 to {points - 1}, or 'none' to skip):",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("Skip Zone ➡️", callback_data="addroute:skipzone")]]
-                ),
-            )
+        await _render_screen(
+            update,
+            context,
+            f"🔶 How many partial (Zone) points should this route award? "
+            f"(Enter 1 to {points - 1}, or 'none' to skip):",
+            reply_markup=_addroute_zone_keyboard(),
+        )
         return ADDROUTE_ZONE
 
     if data == "addroute:done":
         await query.answer("Publishing route...")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         if query.message:
             return await _finalize_addroute(query.message, update, context)
         _clear_conversation_data(context)
@@ -1225,38 +1395,56 @@ def _editroute_menu_keyboard(route: Route, *, is_admin: bool) -> InlineKeyboardM
     ]
     if is_admin:
         rows.append([InlineKeyboardButton("🗑️ Delete Route", callback_data="editroute:delete")])
-    rows.append([InlineKeyboardButton("✅ Done Editing", callback_data="editroute:done")])
+    rows.append(
+        [
+            InlineKeyboardButton("✅ Done Editing", callback_data="editroute:done"),
+            InlineKeyboardButton("Cancel ❌", callback_data="editroute:cancel"),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
 async def _send_editroute_menu(
-    message: Any, update: Update, context: ContextTypes.DEFAULT_TYPE, route_id: int
+    message: Any,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    route_id: int,
+    *,
+    banner: str = "",
 ) -> int:
     store = _store(context)
     route = store.get_route(route_id)
     if route is None:
         _clear_conversation_data(context)
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Route #{route_id} not found.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     context.user_data["editroute_id"] = route.id
-    await message.reply_text(
-        _format_editroute_menu_text(route, store=store),
+    body = _format_editroute_menu_text(route, store=store)
+    text = f"{banner}\n\n{body}" if banner else body
+    await _render_screen(
+        update,
+        context,
+        text,
         reply_markup=_editroute_menu_keyboard(route, is_admin=_is_admin(update)),
     )
     return EDITROUTE_MENU
 
 
 async def start_editroute_picker(
-    message: Any, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     """Display an inline route picker for /editroute when no route_id is given."""
     _clear_conversation_data(context)
     all_routes = _store(context).list_routes(active_only=False)
     if not all_routes:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No routes have been published yet.",
             reply_markup=_menu_button_markup(),
         )
@@ -1272,7 +1460,9 @@ async def start_editroute_picker(
         for r in all_routes[:25]
     ]
     kb.append([InlineKeyboardButton("Cancel ❌", callback_data="editroute:cancel")])
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         "✏️ Select a route to edit (or reply with the route ID, or /cancel):",
         reply_markup=InlineKeyboardMarkup(kb),
     )
@@ -1284,17 +1474,21 @@ async def edit_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.effective_message:
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
     if not context.args:
-        return await start_editroute_picker(update.effective_message, context)
+        return await start_editroute_picker(update, context)
 
     if len(context.args) != 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /editroute [route_id]",
             reply_markup=_menu_button_markup(),
         )
@@ -1302,7 +1496,9 @@ async def edit_route_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     route_id = _parse_positive_int(context.args[0], strip_hash=True)
     if route_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /editroute [route_id]",
             reply_markup=_menu_button_markup(),
         )
@@ -1324,15 +1520,12 @@ async def editroute_select_callback(
         return ConversationHandler.END
 
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
     if data == "editroute:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     parts = data.split(":")
@@ -1353,7 +1546,9 @@ async def editroute_select_text(
         return ConversationHandler.END
     if not _can_manage_routes(update, context):
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Routesetter or admin access required.",
             reply_markup=_menu_button_markup(),
         )
@@ -1361,11 +1556,40 @@ async def editroute_select_text(
 
     route_id = _parse_positive_int(update.effective_message.text or "", strip_hash=True)
     if route_id is None:
-        await update.effective_message.reply_text(
-            "Please reply with a valid numeric route ID (e.g. 1), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please reply with a valid numeric route ID (e.g. 1), or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="editroute:cancel"),
         )
         return EDITROUTE_SELECT
     return await _send_editroute_menu(update.effective_message, update, context, route_id)
+
+
+async def editroute_substate_nav_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel buttons from /editroute text sub-states."""
+    query = update.callback_query
+    if not query or not query.message:
+        return ConversationHandler.END
+    if not _can_manage_routes(update, context):
+        await query.answer("Routesetter or admin access required.", show_alert=True)
+        return ConversationHandler.END
+    route_id = int(context.user_data.get("editroute_id") or 0)
+    data = query.data or ""
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "editroute:back":
+        await query.answer()
+        return await _send_editroute_menu(query.message, update, context, route_id)
+    await query.answer("Invalid option.", show_alert=True)
+    return EDITROUTE_MENU
 
 
 async def editroute_menu_callback(
@@ -1391,23 +1615,20 @@ async def editroute_menu_callback(
     if data == "editroute:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     if data == "editroute:done":
         _clear_conversation_data(context)
         await query.answer("Finished editing.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"✅ Finished editing Route #{route.id} ('{route.name}').",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
         return ConversationHandler.END
 
@@ -1429,19 +1650,18 @@ async def editroute_menu_callback(
             details=f"Route #{route.id} ('{route.name}') {state_str}",
         )
         await query.answer(f"Route #{route.id} {state_str}.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         note = (
             " (previous expiration had passed, so active time is now Permanent — use ⏱️ Active Time to set a limit)"
             if (was_expired and updated and updated.active)
             else ""
         )
-        await query.message.reply_text(
-            f"Route #{route.id} ('{route.name}') has been {state_str}{note}."
+        return await _send_editroute_menu(
+            query.message,
+            update,
+            context,
+            route.id,
+            banner=f"Route #{route.id} ('{route.name}') has been {state_str}{note}.",
         )
-        return await _send_editroute_menu(query.message, update, context, route.id)
 
     if data == "editroute:delete":
         if not _is_admin(update):
@@ -1451,10 +1671,6 @@ async def editroute_menu_callback(
             )
             return EDITROUTE_MENU
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         details = store.get_route_details(route.id) or {}
         tops_cnt = int(details.get("completions_count", 0))
         zones_cnt = int(details.get("zones_count", 0))
@@ -1471,7 +1687,9 @@ async def editroute_menu_callback(
             if impact_parts
             else "\n"
         )
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"⚠️ Permanently delete Route #{route.id} ('{route.name}')?\n"
             f"{impact_line}"
             "This will permanently delete the route and revert everything related to it "
@@ -1484,7 +1702,8 @@ async def editroute_menu_callback(
                             "Confirm Delete 🗑️", callback_data="editroute:delete_confirm"
                         ),
                         InlineKeyboardButton("⬅️ Back", callback_data="editroute:delete_back"),
-                    ]
+                    ],
+                    [InlineKeyboardButton("Cancel ❌", callback_data="editroute:cancel")],
                 ]
             ),
         )
@@ -1501,21 +1720,16 @@ async def editroute_menu_callback(
             details=f"Cleared {removed} picture(s) from Route #{route.id}",
         )
         await query.answer("Pictures cleared.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"🗑️ Removed {removed} picture(s) from Route #{route.id} ('{route.name}')."
+        return await _send_editroute_menu(
+            query.message,
+            update,
+            context,
+            route.id,
+            banner=f"🗑️ Removed {removed} picture(s) from Route #{route.id} ('{route.name}').",
         )
-        return await _send_editroute_menu(query.message, update, context, route.id)
 
     if data == "editroute:field:duration":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -1527,10 +1741,12 @@ async def editroute_menu_callback(
                         "♾️ Make Permanent", callback_data="editroute:dur:permanent"
                     ),
                 ],
-                [InlineKeyboardButton("⬅️ Back", callback_data="editroute:back")],
+                _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
             ]
         )
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"⏱️ Edit active time for Route #{route.id} ('{route.name}')\n"
             f"Current: {_format_route_duration(route)}\n\n"
             f"Enter a number of days from now (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
@@ -1541,21 +1757,16 @@ async def editroute_menu_callback(
 
     if data == "editroute:field:name":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"✏️ Send the new name for Route #{route.id} (current: '{route.name}'), or /cancel:"
+        await _render_screen(
+            update,
+            context,
+            f"✏️ Send the new name for Route #{route.id} (current: '{route.name}'), or /cancel:",
+            reply_markup=_nav_markup(back_cb="editroute:back", cancel_cb="editroute:cancel"),
         )
         return EDITROUTE_NAME
 
     if data == "editroute:field:category":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         kb = [
             [
                 InlineKeyboardButton(ROUTE_CATEGORIES[0], callback_data="editroute:cat:0"),
@@ -1565,9 +1776,11 @@ async def editroute_menu_callback(
                 InlineKeyboardButton(ROUTE_CATEGORIES[2], callback_data="editroute:cat:2"),
                 InlineKeyboardButton(ROUTE_CATEGORIES[3], callback_data="editroute:cat:3"),
             ],
-            [InlineKeyboardButton("⬅️ Back", callback_data="editroute:back")],
+            _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
         ]
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"📍 Choose or type the category for Route #{route.id} ('{route.name}'):",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -1575,12 +1788,11 @@ async def editroute_menu_callback(
 
     if data == "editroute:field:points":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"🏆 Send the new top points for Route #{route.id} (positive integer, current: {route.points}), or /cancel:"
+        await _render_screen(
+            update,
+            context,
+            f"🏆 Send the new top points for Route #{route.id} (positive integer, current: {route.points}), or /cancel:",
+            reply_markup=_nav_markup(back_cb="editroute:back", cancel_cb="editroute:cancel"),
         )
         return EDITROUTE_POINTS
 
@@ -1592,17 +1804,15 @@ async def editroute_menu_callback(
             )
             return EDITROUTE_MENU
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         kb_rows: list[list[InlineKeyboardButton]] = []
         if route.zone_points is not None:
             kb_rows.append(
                 [InlineKeyboardButton("🗑️ Clear Zone Points", callback_data="editroute:clearzone")]
             )
-        kb_rows.append([InlineKeyboardButton("⬅️ Back", callback_data="editroute:back")])
-        await query.message.reply_text(
+        kb_rows.append(_nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"))
+        await _render_screen(
+            update,
+            context,
             f"🔶 Enter partial (Zone) points for Route #{route.id} ('{route.name}') "
             f"(1 to {route.points - 1}, or 'none' to clear), or /cancel:",
             reply_markup=InlineKeyboardMarkup(kb_rows),
@@ -1611,16 +1821,17 @@ async def editroute_menu_callback(
 
     if data == "editroute:field:photos":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         context.user_data["editroute_photo_count"] = 0
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"📸 Send picture(s) to attach to Route #{route.id} ('{route.name}').\n"
             "Send /done (or tap Done Adding Pictures ✅) when finished, or /cancel.",
             reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Done Adding Pictures ✅", callback_data="editroute:photos_done")]]
+                [
+                    [InlineKeyboardButton("Done Adding Pictures ✅", callback_data="editroute:photos_done")],
+                    _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
+                ]
             ),
         )
         return EDITROUTE_PHOTOS
@@ -1636,9 +1847,12 @@ async def editroute_done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     _clear_conversation_data(context)
     if update.effective_message:
         label = f"Route #{route.id} ('{route.name}')" if route else "route"
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"✅ Finished editing {label}.",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
     return ConversationHandler.END
 
@@ -1652,15 +1866,18 @@ async def editroute_name_text(
     route_id = int(context.user_data.get("editroute_id") or 0)
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text(
-            "Please enter a valid non-empty route name, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid non-empty route name, or /cancel.",
+            reply_markup=_nav_markup(back_cb="editroute:back", cancel_cb="editroute:cancel"),
         )
         return EDITROUTE_NAME
     updated = _store(context).update_route(route_id, name=name)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
     _log_action(
@@ -1671,16 +1888,19 @@ async def editroute_name_text(
         target_id=route_id,
         details=f"Route #{route_id} renamed to '{updated.name}'",
     )
-    await update.effective_message.reply_text(
-        f"✅ Route #{route_id} name updated to '{updated.name}'."
+    return await _send_editroute_menu(
+        update.effective_message,
+        update,
+        context,
+        route_id,
+        banner=f"✅ Route #{route_id} name updated to '{updated.name}'.",
     )
-    return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
 
 async def editroute_category_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle inline category button selection in EDITROUTE_CATEGORY."""
+    """Handle inline category button selection, Back, or Cancel in EDITROUTE_CATEGORY."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -1690,10 +1910,14 @@ async def editroute_category_callback(
 
     route_id = int(context.user_data.get("editroute_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
 
     if data == "editroute:back":
         await query.answer()
@@ -1720,10 +1944,13 @@ async def editroute_category_callback(
         details=f"Route #{route_id} ('{updated.name}') category set to {cat}",
     )
     await query.answer(f"Category set to {cat}.")
-    await query.message.reply_text(
-        f"Route #{route_id} ('{updated.name}') category set to {cat}."
+    return await _send_editroute_menu(
+        query.message,
+        update,
+        context,
+        route_id,
+        banner=f"Route #{route_id} ('{updated.name}') category set to {cat}.",
     )
-    return await _send_editroute_menu(query.message, update, context, route_id)
 
 
 async def editroute_category_text(
@@ -1743,16 +1970,30 @@ async def editroute_category_text(
         category = normalize_route_category(raw)
 
     if category is None:
-        await update.effective_message.reply_text(
-            f"Please choose one of: {', '.join(ROUTE_CATEGORIES)}, or /cancel."
+        kb = [
+            [
+                InlineKeyboardButton(ROUTE_CATEGORIES[0], callback_data="editroute:cat:0"),
+                InlineKeyboardButton(ROUTE_CATEGORIES[1], callback_data="editroute:cat:1"),
+            ],
+            [
+                InlineKeyboardButton(ROUTE_CATEGORIES[2], callback_data="editroute:cat:2"),
+                InlineKeyboardButton(ROUTE_CATEGORIES[3], callback_data="editroute:cat:3"),
+            ],
+            _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
+        ]
+        await _render_screen(
+            update,
+            context,
+            f"Please choose one of: {', '.join(ROUTE_CATEGORIES)}, or /cancel.",
+            reply_markup=InlineKeyboardMarkup(kb),
         )
         return EDITROUTE_CATEGORY
 
     updated = _store(context).update_route(route_id, category=category)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
     _log_action(
@@ -1763,10 +2004,13 @@ async def editroute_category_text(
         target_id=route_id,
         details=f"Route #{route_id} ('{updated.name}') category set to {category}",
     )
-    await update.effective_message.reply_text(
-        f"Route #{route_id} ('{updated.name}') category set to {category}."
+    return await _send_editroute_menu(
+        update.effective_message,
+        update,
+        context,
+        route_id,
+        banner=f"Route #{route_id} ('{updated.name}') category set to {category}.",
     )
-    return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
 
 async def editroute_points_text(
@@ -1778,8 +2022,11 @@ async def editroute_points_text(
     route_id = int(context.user_data.get("editroute_id") or 0)
     pts = _parse_positive_int(update.effective_message.text or "")
     if pts is None:
-        await update.effective_message.reply_text(
-            "Please enter a valid positive whole number for points (e.g. 20), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid positive whole number for points (e.g. 20), or /cancel.",
+            reply_markup=_nav_markup(back_cb="editroute:back", cancel_cb="editroute:cancel"),
         )
         return EDITROUTE_POINTS
 
@@ -1787,8 +2034,8 @@ async def editroute_points_text(
     old_route = store.get_route(route_id)
     if old_route is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
@@ -1807,16 +2054,19 @@ async def editroute_points_text(
         if (had_zone and updated and updated.zone_points is None)
         else ""
     )
-    await update.effective_message.reply_text(
-        f"✅ Route #{route_id} ('{old_route.name}') points set to {pts} pts{zone_cleared_note}."
+    return await _send_editroute_menu(
+        update.effective_message,
+        update,
+        context,
+        route_id,
+        banner=f"✅ Route #{route_id} ('{old_route.name}') points set to {pts} pts{zone_cleared_note}.",
     )
-    return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
 
 async def editroute_duration_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle Default, Permanent, or Back buttons in EDITROUTE_DURATION."""
+    """Handle Default, Permanent, Back, or Cancel buttons in EDITROUTE_DURATION."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -1826,10 +2076,14 @@ async def editroute_duration_callback(
 
     route_id = int(context.user_data.get("editroute_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
 
     if data == "editroute:back":
         await query.answer()
@@ -1856,11 +2110,16 @@ async def editroute_duration_callback(
             if not updated.active
             else ""
         )
-        await query.message.reply_text(
-            f"⏱️ Route #{route_id} ('{updated.name}') active time set to "
-            f"{DEFAULT_ROUTE_ACTIVE_DAYS} days ({_format_route_duration(updated)}).{inactive_note}"
+        return await _send_editroute_menu(
+            query.message,
+            update,
+            context,
+            route_id,
+            banner=(
+                f"⏱️ Route #{route_id} ('{updated.name}') active time set to "
+                f"{DEFAULT_ROUTE_ACTIVE_DAYS} days ({_format_route_duration(updated)}).{inactive_note}"
+            ),
         )
-        return await _send_editroute_menu(query.message, update, context, route_id)
 
     if data == "editroute:dur:permanent":
         updated = store.update_route(route_id, active_days=None)
@@ -1882,10 +2141,13 @@ async def editroute_duration_callback(
             if not updated.active
             else ""
         )
-        await query.message.reply_text(
-            f"♾️ Route #{route_id} ('{updated.name}') is now set to Permanent.{inactive_note}"
+        return await _send_editroute_menu(
+            query.message,
+            update,
+            context,
+            route_id,
+            banner=f"♾️ Route #{route_id} ('{updated.name}') is now set to Permanent.{inactive_note}",
         )
-        return await _send_editroute_menu(query.message, update, context, route_id)
 
     await query.answer("Invalid option.", show_alert=True)
     return EDITROUTE_DURATION
@@ -1905,8 +2167,8 @@ async def editroute_duration_text(
         updated = store.update_route(route_id, active_days=None)
         if updated is None:
             _clear_conversation_data(context)
-            await update.effective_message.reply_text(
-                f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+            await _render_screen(
+                update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
             )
             return ConversationHandler.END
         _log_action(
@@ -1922,10 +2184,13 @@ async def editroute_duration_text(
             if not updated.active
             else ""
         )
-        await update.effective_message.reply_text(
-            f"♾️ Route #{route_id} ('{updated.name}') is now set to Permanent.{inactive_note}"
+        return await _send_editroute_menu(
+            update.effective_message,
+            update,
+            context,
+            route_id,
+            banner=f"♾️ Route #{route_id} ('{updated.name}') is now set to Permanent.{inactive_note}",
         )
-        return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
     if raw == "default":
         days: Optional[int] = DEFAULT_ROUTE_ACTIVE_DAYS
@@ -1933,17 +2198,34 @@ async def editroute_duration_text(
         days = _parse_positive_int(raw)
 
     if days is None or days > MAX_ROUTE_ACTIVE_DAYS:
-        await update.effective_message.reply_text(
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"⏱️ Default ({DEFAULT_ROUTE_ACTIVE_DAYS} days)",
+                        callback_data="editroute:dur:default",
+                    ),
+                    InlineKeyboardButton(
+                        "♾️ Make Permanent", callback_data="editroute:dur:permanent"
+                    ),
+                ],
+                _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
+            ]
+        )
+        await _render_screen(
+            update,
+            context,
             f"Please enter a valid number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
-            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), or 'permanent', or /cancel."
+            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), or 'permanent', or /cancel.",
+            reply_markup=kb,
         )
         return EDITROUTE_DURATION
 
     updated = store.update_route(route_id, active_days=days)
     if updated is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
     day_word = "day" if days == 1 else "days"
@@ -1960,17 +2242,22 @@ async def editroute_duration_text(
         if not updated.active
         else ""
     )
-    await update.effective_message.reply_text(
-        f"⏱️ Route #{route_id} ('{updated.name}') active time set to {days} {day_word} "
-        f"({_format_route_duration(updated)}).{inactive_note}"
+    return await _send_editroute_menu(
+        update.effective_message,
+        update,
+        context,
+        route_id,
+        banner=(
+            f"⏱️ Route #{route_id} ('{updated.name}') active time set to {days} {day_word} "
+            f"({_format_route_duration(updated)}).{inactive_note}"
+        ),
     )
-    return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
 
 async def editroute_delete_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Confirm or abort permanent route deletion (Admins only)."""
+    """Confirm, go back, or cancel permanent route deletion (Admins only)."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -1980,10 +2267,14 @@ async def editroute_delete_confirm_callback(
 
     route_id = int(context.user_data.get("editroute_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
 
     if data == "editroute:delete_back":
         await query.answer()
@@ -1994,7 +2285,9 @@ async def editroute_delete_confirm_callback(
         deleted_info = _store(context).delete_route(route_id)
         if deleted_info is None:
             await query.answer("Route not found.", show_alert=True)
-            await query.message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 f"Route #{route_id} not found.",
                 reply_markup=_menu_button_markup(),
             )
@@ -2022,10 +2315,13 @@ async def editroute_delete_confirm_callback(
             ),
         )
         await query.answer("Route deleted.")
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"🗑️ Permanently deleted Route #{deleted_route.id} ('{deleted_route.name}') "
             f"and reverted all associated data ({deleted_subs} submission(s)).",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
         return ConversationHandler.END
 
@@ -2036,7 +2332,7 @@ async def editroute_delete_confirm_callback(
 async def editroute_zone_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle Clear Zone Points or Back buttons in EDITROUTE_ZONE."""
+    """Handle Clear Zone Points, Back, or Cancel buttons in EDITROUTE_ZONE."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -2046,10 +2342,14 @@ async def editroute_zone_callback(
 
     route_id = int(context.user_data.get("editroute_id") or 0)
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
 
     if data == "editroute:back":
         await query.answer()
@@ -2057,6 +2357,7 @@ async def editroute_zone_callback(
 
     if data == "editroute:clearzone":
         updated = _store(context).update_route(route_id, zone_points=None)
+        banner = ""
         if updated:
             _log_action(
                 update,
@@ -2066,11 +2367,11 @@ async def editroute_zone_callback(
                 target_id=route_id,
                 details=f"Route #{route_id} ('{updated.name}') zone points cleared",
             )
-            await query.message.reply_text(
-                f"Route #{route_id} ('{updated.name}') zone points cleared."
-            )
+            banner = f"Route #{route_id} ('{updated.name}') zone points cleared."
         await query.answer("Zone points cleared.")
-        return await _send_editroute_menu(query.message, update, context, route_id)
+        return await _send_editroute_menu(
+            query.message, update, context, route_id, banner=banner
+        )
 
     await query.answer("Invalid option.", show_alert=True)
     return EDITROUTE_ZONE
@@ -2087,16 +2388,19 @@ async def editroute_zone_text(
     route = store.get_route(route_id)
     if route is None:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, f"Route #{route_id} not found.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
     if route.points <= 1:
-        await update.effective_message.reply_text(
-            "Routes worth 1 point cannot have partial zone points."
+        return await _send_editroute_menu(
+            update.effective_message,
+            update,
+            context,
+            route_id,
+            banner="Routes worth 1 point cannot have partial zone points.",
         )
-        return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
     raw = (update.effective_message.text or "").strip().lower()
     if raw in {"none", "off", "0", "clear", "skip"}:
@@ -2109,15 +2413,27 @@ async def editroute_zone_text(
             target_id=route_id,
             details=f"Route #{route_id} ('{route.name}') zone points cleared",
         )
-        await update.effective_message.reply_text(
-            f"Route #{route_id} ('{route.name}') zone points cleared."
+        return await _send_editroute_menu(
+            update.effective_message,
+            update,
+            context,
+            route_id,
+            banner=f"Route #{route_id} ('{route.name}') zone points cleared.",
         )
-        return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
     z_pts = _parse_positive_int(raw)
     if z_pts is None or z_pts >= route.points:
-        await update.effective_message.reply_text(
-            f"Zone points for Route #{route_id} must be between 1 and {route.points - 1} (or 'none'), or /cancel."
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        if route.zone_points is not None:
+            kb_rows.append(
+                [InlineKeyboardButton("🗑️ Clear Zone Points", callback_data="editroute:clearzone")]
+            )
+        kb_rows.append(_nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"))
+        await _render_screen(
+            update,
+            context,
+            f"Zone points for Route #{route_id} must be between 1 and {route.points - 1} (or 'none'), or /cancel.",
+            reply_markup=InlineKeyboardMarkup(kb_rows),
         )
         return EDITROUTE_ZONE
 
@@ -2130,10 +2446,13 @@ async def editroute_zone_text(
         target_id=route_id,
         details=f"Route #{route_id} ('{route.name}') zone points set to {z_pts}",
     )
-    await update.effective_message.reply_text(
-        f"Route #{route_id} ('{route.name}') zone points set to {z_pts} pts."
+    return await _send_editroute_menu(
+        update.effective_message,
+        update,
+        context,
+        route_id,
+        banner=f"Route #{route_id} ('{route.name}') zone points set to {z_pts} pts.",
     )
-    return await _send_editroute_menu(update.effective_message, update, context, route_id)
 
 
 async def editroute_zone_non_text(
@@ -2144,12 +2463,24 @@ async def editroute_zone_non_text(
         route_id = int(context.user_data.get("editroute_id") or 0)
         route = _store(context).get_route(route_id)
         if route is None or route.points <= 1:
-            await update.effective_message.reply_text(
-                "Routes worth 1 point cannot have partial zone points."
+            return await _send_editroute_menu(
+                update.effective_message,
+                update,
+                context,
+                route_id,
+                banner="Routes worth 1 point cannot have partial zone points.",
             )
-            return await _send_editroute_menu(update.effective_message, update, context, route_id)
-        await update.effective_message.reply_text(
-            f"Please enter a whole number between 1 and {route.points - 1} (or 'none'), or /cancel."
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        if route.zone_points is not None:
+            kb_rows.append(
+                [InlineKeyboardButton("🗑️ Clear Zone Points", callback_data="editroute:clearzone")]
+            )
+        kb_rows.append(_nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"))
+        await _render_screen(
+            update,
+            context,
+            f"Please enter a whole number between 1 and {route.points - 1} (or 'none'), or /cancel.",
+            reply_markup=InlineKeyboardMarkup(kb_rows),
         )
     return EDITROUTE_ZONE
 
@@ -2162,15 +2493,26 @@ async def editroute_receive_photo(
         return ConversationHandler.END
     route_id = context.user_data.get("editroute_id")
     if route_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Edit session expired. Please run /editroute again.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
+    photos_kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Done Adding Pictures ✅", callback_data="editroute:photos_done")],
+            _nav_row(back_cb="editroute:back", cancel_cb="editroute:cancel"),
+        ]
+    )
     photo_info = _extract_photo_info(update.effective_message)
     if photo_info is None:
-        await update.effective_message.reply_text(
-            "Please send a picture (photo), or send /done when finished, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please send a picture (photo), or send /done when finished, or /cancel.",
+            reply_markup=photos_kb,
         )
         return EDITROUTE_PHOTOS
     file_id, media_type = photo_info
@@ -2179,11 +2521,11 @@ async def editroute_receive_photo(
     added = int(context.user_data.get("editroute_photo_count", 0)) + 1
     context.user_data["editroute_photo_count"] = added
     total = len(store.get_route_photos(int(route_id)))
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"📸 Picture added (#{added} in this batch, {total} total). Send more or /done.",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Done Adding Pictures ✅", callback_data="editroute:photos_done")]]
-        ),
+        reply_markup=photos_kb,
     )
     return EDITROUTE_PHOTOS
 
@@ -2204,17 +2546,20 @@ async def editroute_photos_done(
             details=f"Added {added} picture(s) to Route #{route_id}",
         )
     if update.effective_message:
-        await update.effective_message.reply_text(
-            f"Finished adding {added} picture(s) to Route #{route_id}."
+        return await _send_editroute_menu(
+            update.effective_message,
+            update,
+            context,
+            route_id,
+            banner=f"Finished adding {added} picture(s) to Route #{route_id}.",
         )
-        return await _send_editroute_menu(update.effective_message, update, context, route_id)
     return ConversationHandler.END
 
 
 async def editroute_photos_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Finish adding pictures via inline button and return to the Edit Route Dashboard."""
+    """Finish adding pictures, go back, or cancel via inline button in EDITROUTE_PHOTOS."""
     query = update.callback_query
     if not query or not query.message:
         return ConversationHandler.END
@@ -2222,6 +2567,14 @@ async def editroute_photos_callback(
         await query.answer("Routesetter or admin access required.", show_alert=True)
         return ConversationHandler.END
     route_id = int(context.user_data.get("editroute_id") or 0)
+    data = query.data or ""
+    if data == "editroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
     added = int(context.user_data.pop("editroute_photo_count", 0))
     if added > 0:
         _log_action(
@@ -2232,15 +2585,15 @@ async def editroute_photos_callback(
             target_id=route_id,
             details=f"Added {added} picture(s) to Route #{route_id}",
         )
-    await query.answer("Done adding pictures.")
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await query.message.reply_text(
+    await query.answer("Done adding pictures." if data == "editroute:photos_done" else "")
+    banner = (
         f"Finished adding {added} picture(s) to Route #{route_id}."
+        if (data == "editroute:photos_done" or added > 0)
+        else ""
     )
-    return await _send_editroute_menu(query.message, update, context, route_id)
+    return await _send_editroute_menu(
+        query.message, update, context, route_id, banner=banner
+    )
 
 
 async def stale_addroute_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

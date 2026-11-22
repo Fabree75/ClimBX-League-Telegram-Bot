@@ -19,9 +19,11 @@ from common import (
     _is_admin,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _parse_positive_int,
     _post_review_nav_markup,
-    _reply_chunked,
+    _render_screen,
     _sanitize_single_line,
     _store,
 )
@@ -168,7 +170,9 @@ async def _validate_and_prepare_route_submission(
     store = _store(context)
     route = store.get_route(route_id)
     if route is None or not route.active:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "That route is not active. Check /routes.",
             reply_markup=_menu_button_markup(),
         )
@@ -176,29 +180,41 @@ async def _validate_and_prepare_route_submission(
 
     status = store.get_student_route_status(update.effective_user.id, route_id)
     if status == "approved":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"You have already completed '{route.name}' and received points for it! 🎉",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     if status == "pending":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"You already have a pending submission for '{route.name}'. Please wait for an admin to review it.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
     context.user_data["route_id"] = route.id
-    await update.effective_message.reply_text(_video_prompt_for_route(route))
+    await _render_screen(
+        update,
+        context,
+        _video_prompt_for_route(route),
+        reply_markup=_nav_markup(back_cb="subroute:back", cancel_cb="subroute:cancel"),
+    )
     return SUBMIT_PROOF
 
 
 async def prompt_open_routes_for_submit(
-    message: Any, store: LeagueStore, user_id: int
+    update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> int:
     """List open routes for a registered student and enter SUBMIT_ROUTE state."""
+    store = _store(context)
     if not store.is_registered(user_id):
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
@@ -206,7 +222,9 @@ async def prompt_open_routes_for_submit(
 
     active_routes = store.list_routes(active_only=True)
     if not active_routes:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No active routes are available right now.",
             reply_markup=_menu_button_markup(),
         )
@@ -214,7 +232,9 @@ async def prompt_open_routes_for_submit(
     statuses = store.get_student_route_statuses(user_id)
     open_routes = [r for r in active_routes if statuses.get(r.id) not in {"approved", "pending"}]
     if not open_routes:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "You have already completed or submitted all active routes! 🎉",
             reply_markup=_menu_button_markup(),
         )
@@ -225,10 +245,22 @@ async def prompt_open_routes_for_submit(
         + ")"
         for r in open_routes
     )
-    await _reply_chunked(
-        message,
+    kb: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                _truncate_button_label(f"🧗 #{r.id}: {r.name} ({r.points} pts)"),
+                callback_data=f"subroute:pick:{r.id}",
+            )
+        ]
+        for r in open_routes[:20]
+    ]
+    kb.append(_nav_row(cancel_cb="subroute:cancel"))
+    await _render_screen(
+        update,
+        context,
         f"Which route are you submitting for?\n\n{route_lines}\n\n"
-        "Reply with the route number (e.g. 1), or /cancel.",
+        "Tap a route below or reply with the route number (e.g. 1), or /cancel.",
+        reply_markup=InlineKeyboardMarkup(kb),
     )
     return SUBMIT_ROUTE
 
@@ -241,7 +273,9 @@ async def submit_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     store = _store(context)
     user_id = update.effective_user.id
     if not store.is_registered(user_id):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
@@ -249,16 +283,45 @@ async def submit_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     parts = (update.effective_message.text or "").split(maxsplit=1)
     if len(parts) == 1:
-        return await prompt_open_routes_for_submit(update.effective_message, store, user_id)
+        return await prompt_open_routes_for_submit(update, context, user_id)
 
     route_id = _parse_positive_int(parts[1], strip_hash=True)
     if route_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /submit <route_id>",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
+    return await _validate_and_prepare_route_submission(update, context, route_id)
+
+
+async def submit_route_select_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle clicking a route button or Cancel in SUBMIT_ROUTE."""
+    query = update.callback_query
+    if not query or not update.effective_user:
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "subroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "subroute" or parts[1] != "pick":
+        await query.answer("Invalid route selection.", show_alert=True)
+        return SUBMIT_ROUTE
+    route_id = _parse_positive_int(parts[2])
+    if route_id is None:
+        await query.answer("Invalid route selection.", show_alert=True)
+        return SUBMIT_ROUTE
+    await query.answer()
     return await _validate_and_prepare_route_submission(update, context, route_id)
 
 
@@ -268,11 +331,39 @@ async def submit_select_route(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ConversationHandler.END
     route_id = _parse_positive_int(update.effective_message.text or "", strip_hash=True)
     if route_id is None:
-        await update.effective_message.reply_text(
-            "Please reply with a valid numeric route ID (e.g. 1), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please tap a route button above or reply with a valid numeric route ID (e.g. 1), or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="subroute:cancel"),
         )
         return SUBMIT_ROUTE
     return await _validate_and_prepare_route_submission(update, context, route_id)
+
+
+async def submit_proof_nav_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel buttons while waiting for route video proof."""
+    query = update.callback_query
+    if not query or not update.effective_user:
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "subroute:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "subroute:back":
+        context.user_data.pop("route_id", None)
+        await query.answer()
+        return await prompt_open_routes_for_submit(
+            update, context, update.effective_user.id
+        )
+    await query.answer("Invalid action.", show_alert=True)
+    return SUBMIT_PROOF
 
 
 def _format_submission_caption(
@@ -416,18 +507,32 @@ async def receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     video_info = _extract_video_info(message)
     if not video_info:
         if getattr(message, "photo", None):
-            await message.reply_text(
-                "⚠️ Photo proofs are not accepted. Please send a video proving your climb, or /cancel."
+            await _render_screen(
+                update,
+                context,
+                "⚠️ Photo proofs are not accepted. Please send a video proving your climb, or /cancel.",
+                reply_markup=_nav_markup(
+                    back_cb="subroute:back", cancel_cb="subroute:cancel"
+                ),
             )
         else:
-            await message.reply_text("Please send a video proof of your climb, or /cancel.")
+            await _render_screen(
+                update,
+                context,
+                "Please send a video proof of your climb, or /cancel.",
+                reply_markup=_nav_markup(
+                    back_cb="subroute:back", cancel_cb="subroute:cancel"
+                ),
+            )
         return SUBMIT_PROOF
 
     video_file_id, media_type = video_info
     store = _store(context)
     raw_route_id = context.user_data.pop("route_id", None)
     if raw_route_id is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission session expired. Please run /submit again.",
             reply_markup=_menu_button_markup(),
         )
@@ -446,7 +551,9 @@ async def receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             err_msg = "You already have a pending submission for this route."
         else:
             err_msg = "Unable to submit: route is no longer active."
-        await message.reply_text(err_msg, reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, err_msg, reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     _log_action(
@@ -457,9 +564,12 @@ async def receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         target_id=submission_id,
         details=f"Route #{route_id} '{route.name if route else ''}' ({media_type})",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Proof submitted (#{submission_id}). An admin will review your video.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
 
     student_row = store.get_student(update.effective_user.id)
@@ -520,20 +630,26 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store = _store(context)
     user_id = update.effective_user.id
     if not store.is_registered(user_id):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
         )
         return
     if not context.args or len(context.args) != 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /withdraw <route_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     route_id = _parse_positive_int(context.args[0], strip_hash=True)
     if route_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /withdraw <route_id>",
             reply_markup=_menu_button_markup(),
         )
@@ -549,8 +665,12 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             target_id=route_id,
             details=reply_msg,
         )
-    await update.effective_message.reply_text(
-        reply_msg, reply_markup=_menu_button_markup()
+    await _render_screen(
+        update,
+        context,
+        reply_msg,
+        reply_markup=_menu_button_markup(),
+        track=not ok,
     )
 
 
@@ -559,22 +679,23 @@ async def pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     items = _unified_pending_items(_store(context))
     if not items:
-        await update.effective_message.reply_text(
-            "No pending submissions.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "No pending submissions.", reply_markup=_menu_button_markup()
         )
         return
     lines = [_format_pending_line(item) for item in items]
     lines.append(
         "\nTip: Tap a submission below to review, tap ▶️ Review Next Pending, or use /submission <id> / /challengesubmission <id>."
     )
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_pending_list_keyboard(items, page=0),
     )
@@ -660,34 +781,18 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         items = _unified_pending_items(store)
         if not items:
             await query.answer("No pending submissions.")
-            if getattr(query.message, "caption", None) is not None:
-                await query.message.reply_text(
-                    "✅ No pending submissions.",
-                    reply_markup=_menu_button_markup(),
-                )
-            else:
-                try:
-                    await query.edit_message_text(
-                        "✅ No pending submissions.",
-                        reply_markup=_menu_button_markup(),
-                    )
-                except Exception:
-                    await query.message.reply_text(
-                        "✅ No pending submissions.",
-                        reply_markup=_menu_button_markup(),
-                    )
+            await _render_screen(
+                update,
+                context,
+                "✅ No pending submissions.",
+                reply_markup=_menu_button_markup(),
+            )
             return
 
         await query.answer()
         page_text = _format_pending_page_text(items, page=page)
         page_kb = _pending_list_keyboard(items, page=page)
-        if getattr(query.message, "caption", None) is not None:
-            await query.message.reply_text(page_text, reply_markup=page_kb)
-        else:
-            try:
-                await query.edit_message_text(page_text, reply_markup=page_kb)
-            except Exception:
-                await query.message.reply_text(page_text, reply_markup=page_kb)
+        await _render_screen(update, context, page_text, reply_markup=page_kb)
         return
 
     if action == "review":
@@ -729,7 +834,9 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         items = _unified_pending_items(store)
         if not items:
             await query.answer("No pending submissions left!", show_alert=True)
-            await query.message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "✅ All pending submissions have been reviewed!",
                 reply_markup=_menu_button_markup(),
             )
@@ -776,23 +883,25 @@ async def all_submissions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     status_filter = "all"
     if context.args:
         status_filter = context.args[0].strip().lower()
         if status_filter not in {"all", "pending", "approved", "top", "zone", "rejected"}:
-            await update.effective_message.reply_text(
+            await _render_screen(
+                update,
+                context,
                 "Usage: /submissions [all|pending|approved|zone|rejected]",
                 reply_markup=_menu_button_markup(),
             )
             return
     rows = _store(context).all_submissions(status_filter=status_filter)
     if not rows:
-        await update.effective_message.reply_text(
-            "No submissions found.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "No submissions found.", reply_markup=_menu_button_markup()
         )
         return
 
@@ -815,8 +924,9 @@ async def all_submissions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"#{row['route_id']} {row['route_name']} [{badge}]"
         )
     lines.append("\nTip: Use /submission <id> to view video & review card.")
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_menu_button_markup(),
     )
@@ -827,26 +937,32 @@ async def view_submission(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.effective_message or not update.effective_chat:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     if not context.args:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /submission <submission_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     submission_id = _parse_positive_int(context.args[0], strip_hash=True)
     if submission_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /submission <submission_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     sub = _store(context).get_submission(submission_id)
     if not sub:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Submission #{submission_id} not found.",
             reply_markup=_menu_button_markup(),
         )
@@ -879,7 +995,9 @@ async def view_submission(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
     except Exception:
         LOGGER.warning("Failed to send submission %s video to admin", submission_id)
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Submission #{submission_id} by {sub['full_name']} for '{sub['route_name']}' "
             f"(Status: {sub['status']}) — could not load video preview.",
             reply_markup=_menu_button_markup(),
@@ -1088,8 +1206,8 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_user or not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     is_approve = (update.effective_message.text or "").split()[0].startswith("/approve")
@@ -1097,7 +1215,9 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
     )
     if submission_id is None or (is_approve and len(context.args) != 1):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /approve <id> or /reject <id> [reason]",
             reply_markup=_menu_button_markup(),
         )
@@ -1118,7 +1238,9 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         rejection_reason=rejection_reason,
     )
     if not submission:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -1133,9 +1255,12 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         details=f"Submission #{submission_id} ({submission['full_name']} — {submission['route_name']}) {status}"
         + (f" ({rejection_reason})" if rejection_reason else ""),
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Submission #{submission_id} {status}.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
 
     admin_display = update.effective_user.first_name or "Admin"
@@ -1157,19 +1282,23 @@ async def zone_review_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.effective_user or not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     if not context.args or len(context.args) != 1:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /zone <submission_id>",
             reply_markup=_menu_button_markup(),
         )
         return
     submission_id = _parse_positive_int(context.args[0], strip_hash=True)
     if submission_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /zone <submission_id>",
             reply_markup=_menu_button_markup(),
         )
@@ -1178,14 +1307,18 @@ async def zone_review_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     store = _store(context)
     sub = store.get_submission(submission_id)
     if sub is None or str(sub["status"]) != "pending":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
         return
 
     if sub["zone_points"] is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Route '{sub['route_name']}' does not have zone points configured. "
             "Zones can only be added or modified via /addroute or /editroute.",
             reply_markup=_menu_button_markup(),
@@ -1199,7 +1332,9 @@ async def zone_review_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         is_zone=True,
     )
     if not reviewed:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -1214,9 +1349,12 @@ async def zone_review_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         target_id=submission_id,
         details=f"Submission #{submission_id} ({reviewed['full_name']} — {reviewed['route_name']}) awarded Zone ({awarded} pts)",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Submission #{submission_id} awarded Zone ({awarded} pts).",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     admin_display = update.effective_user.first_name or "Admin"
     await _finalize_submission_review(
@@ -1421,10 +1559,31 @@ async def review_prompt_entry_callback(
 
     await query.answer()
     if query.message:
-        await query.message.reply_text(
-            f"✏️ Send the rejection reason for Submission #{submission_id} (or /cancel):"
+        await _render_screen(
+            update,
+            context,
+            f"✏️ Send the rejection reason for Submission #{submission_id} (or /cancel):",
+            reply_markup=_nav_markup(cancel_cb="review:cancel_reason"),
+            track=True,
+            delete_previous=False,
+            force_new=True,
         )
     return REVIEW_REJECT_REASON
+
+
+async def review_cancel_reason_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Cancel entering a route rejection reason via inline Cancel button."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    await query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
+    return ConversationHandler.END
 
 
 async def review_reject_reason_text(
@@ -1435,8 +1594,11 @@ async def review_reject_reason_text(
         return ConversationHandler.END
     reason = _sanitize_single_line(update.effective_message.text or "")
     if not reason:
-        await update.effective_message.reply_text(
-            "Please enter a non-empty rejection reason, or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please enter a non-empty rejection reason, or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="review:cancel_reason"),
         )
         return REVIEW_REJECT_REASON
 
@@ -1450,8 +1612,11 @@ async def review_reject_reason_text(
     _clear_conversation_data(context)
 
     if sub_id is None:
-        await update.effective_message.reply_text(
-            "Review session expired.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update,
+            context,
+            "Review session expired.",
+            reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
@@ -1463,7 +1628,9 @@ async def review_reject_reason_text(
         rejection_reason=reason,
     )
     if not submission:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Submission not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -1477,9 +1644,12 @@ async def review_reject_reason_text(
         target_id=int(sub_id),
         details=f"Submission #{sub_id} ({submission['full_name']} — {submission['route_name']}) rejected: {reason}",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Submission #{sub_id} rejected (Reason: {reason}).",
         reply_markup=_post_review_nav_markup(store),
+        track=False,
     )
     admin_display = update.effective_user.first_name or "Admin"
     await _finalize_submission_review(
@@ -1499,15 +1669,17 @@ async def reopen_submission_cmd(update: Update, context: ContextTypes.DEFAULT_TY
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     submission_id = (
         _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
     )
     if submission_id is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /reopen <submission_id>",
             reply_markup=_menu_button_markup(),
         )
@@ -1515,19 +1687,25 @@ async def reopen_submission_cmd(update: Update, context: ContextTypes.DEFAULT_TY
 
     sub, error = _store(context).reopen_submission(submission_id)
     if error == "not_found":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Submission #{submission_id} not found.",
             reply_markup=_menu_button_markup(),
         )
         return
     if error == "already_pending":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Submission #{submission_id} is already pending review.",
             reply_markup=_menu_button_markup(),
         )
         return
     if error == "conflict_active_submission":
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"Cannot reopen submission #{submission_id}: student already has another pending or approved submission for that route.",
             reply_markup=_menu_button_markup(),
         )
@@ -1541,9 +1719,12 @@ async def reopen_submission_cmd(update: Update, context: ContextTypes.DEFAULT_TY
         target_id=submission_id,
         details=f"Reopened submission #{submission_id} ({sub['full_name']} — {sub['route_name']})",
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Submission #{submission_id} reopened to pending. Use /submission {submission_id} to review it.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     try:
         await context.bot.send_message(

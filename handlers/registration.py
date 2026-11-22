@@ -25,8 +25,10 @@ from common import (
     _is_valid_email,
     _log_action,
     _menu_button_markup,
+    _nav_markup,
+    _nav_row,
     _parse_positive_int,
-    _reply_chunked,
+    _render_screen,
     _sanitize_single_line,
     _store,
 )
@@ -54,6 +56,55 @@ def _format_reg_request_text(req: sqlite3.Row) -> str:
     )
 
 
+async def _prompt_register_name(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    current = context.user_data.get("full_name")
+    cur_note = f" (current: {current})" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"What is your full name?{cur_note}",
+        reply_markup=_nav_markup(cancel_cb="reg:cancel"),
+    )
+    return REGISTER_NAME
+
+
+async def _prompt_register_username(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    current = context.user_data.get("username")
+    cur_note = f"\nCurrent username: @{current}" if current else ""
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Skip Username ➡️", callback_data="reg:skip_username")],
+            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+        ]
+    )
+    await _render_screen(
+        update,
+        context,
+        "What username/nickname would you like displayed on the leaderboard?\n"
+        f"(Optional — send a username, tap Skip Username ➡️, or send /skip to use your full name){cur_note}",
+        reply_markup=kb,
+    )
+    return REGISTER_USERNAME
+
+
+async def _prompt_register_email(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, prefix: str = ""
+) -> int:
+    current = context.user_data.get("email")
+    cur_note = f" (current: {current})" if current else ""
+    await _render_screen(
+        update,
+        context,
+        f"{prefix}What is your École Polytechnique email address (name@polytechnique.edu)?{cur_note}",
+        reply_markup=_nav_markup(back_cb="reg:back", cancel_cb="reg:cancel"),
+    )
+    return REGISTER_EMAIL
+
+
 async def register_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Start new student registration (or direct existing students to /editprofile)."""
     message = update.effective_message
@@ -61,8 +112,11 @@ async def register_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     _clear_conversation_data(context)
     if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
-        await message.reply_text(
-            "Please send /register in a private chat with me so your email stays private."
+        await _render_screen(
+            update,
+            context,
+            "Please send /register in a private chat with me so your email stays private.",
+            track=False,
         )
         return ConversationHandler.END
 
@@ -70,15 +124,16 @@ async def register_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     existing = store.get_student(user_id)
     if existing:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"You are already registered as {existing['full_name']}!\n"
             "Use /editprofile (or the Edit Profile button in the menu) to modify your profile.",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
 
-    await message.reply_text("What is your full name?")
-    return REGISTER_NAME
+    return await _prompt_register_name(update, context)
 
 
 async def register_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -87,17 +142,15 @@ async def register_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ConversationHandler.END
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text("Please enter a valid full name.")
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid full name.",
+            reply_markup=_nav_markup(cancel_cb="reg:cancel"),
+        )
         return REGISTER_NAME
     context.user_data["full_name"] = name
-    await update.effective_message.reply_text(
-        "What username/nickname would you like displayed on the leaderboard?\n"
-        "(Optional — send a username, tap Skip Username ➡️, or send /skip to use your full name)",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Skip Username ➡️", callback_data="reg:skip_username")]]
-        ),
-    )
-    return REGISTER_USERNAME
+    return await _prompt_register_username(update, context)
 
 
 async def register_username(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -110,38 +163,58 @@ async def register_username(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     else:
         username = _sanitize_single_line(raw.lstrip("@"))
         if not username:
-            await update.effective_message.reply_text(
-                "Please enter a valid username, tap Skip Username ➡️, or /cancel."
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("Skip Username ➡️", callback_data="reg:skip_username")],
+                    _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+                ]
+            )
+            await _render_screen(
+                update,
+                context,
+                "Please enter a valid username, tap Skip Username ➡️, or /cancel.",
+                reply_markup=kb,
             )
             return REGISTER_USERNAME
         context.user_data["username"] = username
-    await update.effective_message.reply_text(
-        "What is your École Polytechnique email address (name@polytechnique.edu)?"
-    )
-    return REGISTER_EMAIL
+    return await _prompt_register_email(update, context)
 
 
 async def register_skip_username(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Skip optional username via /skip command or inline button during /register."""
     context.user_data["username"] = None
     if update.callback_query:
-        query = update.callback_query
-        await query.answer("Username skipped.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        if query.message:
-            await query.message.reply_text(
-                "Skipped username (your full name will be shown on the leaderboard).\n"
-                "What is your École Polytechnique email address (name@polytechnique.edu)?"
-            )
-    elif update.effective_message:
-        await update.effective_message.reply_text(
-            "Skipped username (your full name will be shown on the leaderboard).\n"
-            "What is your École Polytechnique email address (name@polytechnique.edu)?"
-        )
-    return REGISTER_EMAIL
+        await update.callback_query.answer("Username skipped.")
+    return await _prompt_register_email(
+        update,
+        context,
+        prefix="Skipped username (your full name will be shown on the leaderboard).\n",
+    )
+
+
+async def register_back_to_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Return from REGISTER_USERNAME back to REGISTER_NAME preserving entered data."""
+    if update.callback_query:
+        await update.callback_query.answer()
+    return await _prompt_register_name(update, context)
+
+
+async def register_back_to_username(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Return from REGISTER_EMAIL back to REGISTER_USERNAME preserving entered data."""
+    if update.callback_query:
+        await update.callback_query.answer()
+    return await _prompt_register_username(update, context)
+
+
+async def register_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Cancel registration from any step via inline Cancel button."""
+    _clear_conversation_data(context)
+    if update.callback_query:
+        await update.callback_query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
+    return ConversationHandler.END
 
 
 async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -150,8 +223,11 @@ async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     email = (update.effective_message.text or "").strip().lower()
     if not _is_valid_email(email):
-        await update.effective_message.reply_text(
-            "Please send a valid @polytechnique.edu email address (e.g. firstname.lastname@polytechnique.edu)."
+        await _render_screen(
+            update,
+            context,
+            "Please send a valid @polytechnique.edu email address (e.g. firstname.lastname@polytechnique.edu).",
+            reply_markup=_nav_markup(back_cb="reg:back", cancel_cb="reg:cancel"),
         )
         return REGISTER_EMAIL
 
@@ -159,7 +235,9 @@ async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     username = context.user_data.get("username")
     if not full_name:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Registration session expired. Please run /register again.",
             reply_markup=_menu_button_markup(),
         )
@@ -176,13 +254,11 @@ async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
     kb = InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm"),
-                InlineKeyboardButton("Cancel ❌", callback_data="reg:cancel"),
-            ]
+            [InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm")],
+            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
         ]
     )
-    await update.effective_message.reply_text(summary_text, reply_markup=kb)
+    await _render_screen(update, context, summary_text, reply_markup=kb)
     return REGISTER_CONFIRM
 
 
@@ -194,7 +270,9 @@ async def _complete_registration(
     email = context.user_data.get("email")
     _clear_conversation_data(context)
     if not full_name or not email:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Registration session expired. Please run /register again.",
             reply_markup=_menu_button_markup(),
         )
@@ -209,9 +287,12 @@ async def _complete_registration(
         target_id=user_id,
         details=f"Registered as {full_name} ({_format_short_username(username)}, {email})",
     )
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         "Registration saved. Good luck climbing!",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     return ConversationHandler.END
 
@@ -219,22 +300,23 @@ async def _complete_registration(
 async def register_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle Confirm or Cancel buttons on the registration confirmation step."""
+    """Handle Confirm, Back, or Cancel buttons on the registration confirmation step."""
     query = update.callback_query
     if not query or not update.effective_user:
         return ConversationHandler.END
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
 
     if data == "reg:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        if query.message:
-            await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
+
+    if data == "reg:back":
+        await query.answer()
+        return await _prompt_register_email(update, context)
 
     if data == "reg:confirm":
         await query.answer("Registration confirmed!")
@@ -262,13 +344,22 @@ async def register_confirm_text(
         )
     if raw in {"no", "n", "cancel"}:
         _clear_conversation_data(context)
-        await update.effective_message.reply_text(
-            "Cancelled.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
         )
         return ConversationHandler.END
 
-    await update.effective_message.reply_text(
-        "Please tap Confirm & Register ✅ or Cancel ❌ above (or reply 'confirm' or /cancel)."
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm")],
+            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+        ]
+    )
+    await _render_screen(
+        update,
+        context,
+        "Please tap Confirm & Register ✅, Back ⬅️, or Cancel ❌ below (or reply 'confirm' or /cancel).",
+        reply_markup=kb,
     )
     return REGISTER_CONFIRM
 
@@ -331,19 +422,23 @@ def _editprofile_menu_keyboard(
 
 
 async def _send_editprofile_menu(
-    message: Any, user_id: int, context: ContextTypes.DEFAULT_TYPE
+    update: Update, user_id: int, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     store = _store(context)
     existing = store.get_student(user_id)
     if existing is None:
         _clear_conversation_data(context)
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "You are not registered yet. Use /register to join the league!",
             reply_markup=_menu_button_markup(),
         )
         return ConversationHandler.END
     pending_req = store.get_pending_registration_request(user_id)
-    await message.reply_text(
+    await _render_screen(
+        update,
+        context,
         _format_editprofile_menu_text(existing, context, pending_req),
         reply_markup=_editprofile_menu_keyboard(context),
     )
@@ -357,8 +452,11 @@ async def editprofile_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return ConversationHandler.END
     _clear_conversation_data(context)
     if getattr(update.effective_chat, "type", None) in {"group", "supergroup"}:
-        await message.reply_text(
-            "Please use /editprofile in a private chat with me so your email stays private."
+        await _render_screen(
+            update,
+            context,
+            "Please use /editprofile in a private chat with me so your email stays private.",
+            track=False,
         )
         return ConversationHandler.END
 
@@ -366,7 +464,9 @@ async def editprofile_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user_id = update.effective_user.id
     existing = store.get_student(user_id)
     if existing is None:
-        await message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "You are not registered yet. Use /register to join the league!",
             reply_markup=_menu_button_markup(),
         )
@@ -377,13 +477,13 @@ async def editprofile_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         str(existing["username"]) if existing["username"] is not None else None
     )
     context.user_data["editprof_email"] = str(existing["email"])
-    return await _send_editprofile_menu(message, user_id, context)
+    return await _send_editprofile_menu(update, user_id, context)
 
 
 async def editprofile_menu_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle button selections in the /editprofile menu."""
+    """Handle button selections in the /editprofile menu and Back/Cancel in sub-states."""
     query = update.callback_query
     if not query or not query.message or not update.effective_user:
         return ConversationHandler.END
@@ -399,33 +499,33 @@ async def editprofile_menu_callback(
     if data == "editprof:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
+
+    if data == "editprof:back":
+        await query.answer()
+        return await _send_editprofile_menu(update, user_id, context)
 
     if data == "editprof:clear_username":
         context.user_data["editprof_username"] = None
         await query.answer("Username cleared in draft.")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        return await _send_editprofile_menu(query.message, user_id, context)
+        return await _send_editprofile_menu(update, user_id, context)
 
     if data == "editprof:field:username":
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("Clear Username 🗑️", callback_data="editprof:clear_username")],
+                _nav_row(back_cb="editprof:back", cancel_cb="editprof:cancel"),
+            ]
+        )
+        await _render_screen(
+            update,
+            context,
             "🏷️ Send your new leaderboard username (or tap Clear Username 🗑️ / send 'none' to remove it, or /cancel):",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Clear Username 🗑️", callback_data="editprof:clear_username")]]
-            ),
+            reply_markup=kb,
         )
         return EDITPROFILE_USERNAME
 
@@ -438,17 +538,19 @@ async def editprofile_menu_callback(
             )
             return EDITPROFILE_MENU
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
         if data == "editprof:field:name":
-            await query.message.reply_text(
-                "✏️ Send the new full name you want to request (or /cancel):"
+            await _render_screen(
+                update,
+                context,
+                "✏️ Send the new full name you want to request (or /cancel):",
+                reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
             )
             return EDITPROFILE_NAME
-        await query.message.reply_text(
-            "📧 Send the new École Polytechnique email address (name@polytechnique.edu) you want to request (or /cancel):"
+        await _render_screen(
+            update,
+            context,
+            "📧 Send the new École Polytechnique email address (name@polytechnique.edu) you want to request (or /cancel):",
+            reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
         )
         return EDITPROFILE_EMAIL
 
@@ -473,10 +575,6 @@ async def editprofile_menu_callback(
             return EDITPROFILE_MENU
 
         await query.answer()
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
 
         if name_changed or email_changed:
             action_note = (
@@ -498,14 +596,11 @@ async def editprofile_menu_callback(
         )
         kb = InlineKeyboardMarkup(
             [
-                [
-                    InlineKeyboardButton("Confirm Changes ✅", callback_data="editprof:confirm"),
-                    InlineKeyboardButton("⬅️ Back", callback_data="editprof:back"),
-                ],
-                [InlineKeyboardButton("Cancel ❌", callback_data="editprof:cancel")],
+                [InlineKeyboardButton("Confirm Changes ✅", callback_data="editprof:confirm")],
+                _nav_row(back_cb="editprof:back", cancel_cb="editprof:cancel"),
             ]
         )
-        await query.message.reply_text(confirm_text, reply_markup=kb)
+        await _render_screen(update, context, confirm_text, reply_markup=kb)
         return EDITPROFILE_CONFIRM
 
     await query.answer("Invalid option.", show_alert=True)
@@ -520,12 +615,15 @@ async def editprofile_name_text(
         return ConversationHandler.END
     name = _sanitize_single_line(update.effective_message.text or "")
     if not name:
-        await update.effective_message.reply_text("Please enter a valid non-empty full name, or /cancel.")
+        await _render_screen(
+            update,
+            context,
+            "Please enter a valid non-empty full name, or /cancel.",
+            reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
+        )
         return EDITPROFILE_NAME
     context.user_data["editprof_full_name"] = name
-    return await _send_editprofile_menu(
-        update.effective_message, update.effective_user.id, context
-    )
+    return await _send_editprofile_menu(update, update.effective_user.id, context)
 
 
 async def editprofile_username_text(
@@ -540,14 +638,21 @@ async def editprofile_username_text(
     else:
         cleaned = _sanitize_single_line(raw.lstrip("@"))
         if not cleaned:
-            await update.effective_message.reply_text(
-                "Please enter a valid username (or 'none' to clear), or /cancel."
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("Clear Username 🗑️", callback_data="editprof:clear_username")],
+                    _nav_row(back_cb="editprof:back", cancel_cb="editprof:cancel"),
+                ]
+            )
+            await _render_screen(
+                update,
+                context,
+                "Please enter a valid username (or 'none' to clear), or /cancel.",
+                reply_markup=kb,
             )
             return EDITPROFILE_USERNAME
         context.user_data["editprof_username"] = cleaned
-    return await _send_editprofile_menu(
-        update.effective_message, update.effective_user.id, context
-    )
+    return await _send_editprofile_menu(update, update.effective_user.id, context)
 
 
 async def editprofile_email_text(
@@ -558,14 +663,15 @@ async def editprofile_email_text(
         return ConversationHandler.END
     email = (update.effective_message.text or "").strip().lower()
     if not _is_valid_email(email):
-        await update.effective_message.reply_text(
-            "Please send a valid @polytechnique.edu email address (e.g. firstname.lastname@polytechnique.edu), or /cancel."
+        await _render_screen(
+            update,
+            context,
+            "Please send a valid @polytechnique.edu email address (e.g. firstname.lastname@polytechnique.edu), or /cancel.",
+            reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
         )
         return EDITPROFILE_EMAIL
     context.user_data["editprof_email"] = email
-    return await _send_editprofile_menu(
-        update.effective_message, update.effective_user.id, context
-    )
+    return await _send_editprofile_menu(update, update.effective_user.id, context)
 
 
 async def editprofile_confirm_callback(
@@ -584,20 +690,17 @@ async def editprofile_confirm_callback(
         return ConversationHandler.END
 
     data = query.data or ""
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
     if data == "editprof:cancel":
         _clear_conversation_data(context)
         await query.answer("Cancelled.")
-        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
         return ConversationHandler.END
 
     if data == "editprof:back":
         await query.answer()
-        return await _send_editprofile_menu(query.message, user_id, context)
+        return await _send_editprofile_menu(update, user_id, context)
 
     if data != "editprof:confirm":
         await query.answer("Invalid option.", show_alert=True)
@@ -623,9 +726,12 @@ async def editprofile_confirm_callback(
         )
         await query.answer("Profile updated!")
         u_label = f"@{draft_user}" if draft_user else "cleared (full name will be shown)"
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             f"✅ Profile updated! Your leaderboard username is now {u_label}.",
             reply_markup=_menu_button_markup(),
+            track=False,
         )
         return ConversationHandler.END
 
@@ -635,7 +741,9 @@ async def editprofile_confirm_callback(
         )
     except ValueError:
         await query.answer("Request already pending.", show_alert=True)
-        await query.message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "You already have a pending profile modification request awaiting admin review.",
             reply_markup=_menu_button_markup(),
         )
@@ -651,9 +759,12 @@ async def editprofile_confirm_callback(
     )
 
     await query.answer("Profile modification request submitted!")
-    await query.message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"📨 Profile modification request (#{req_id}) submitted! An admin will review your request.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     req = store.get_registration_request(req_id)
     if req is not None:
@@ -750,13 +861,15 @@ async def regrequests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     rows = _store(context).list_registration_requests(status="pending")
     if not rows:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "No pending profile modification requests.",
             reply_markup=_menu_button_markup(),
         )
@@ -768,8 +881,9 @@ async def regrequests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         for r in rows
     ]
     lines.append("\nUse /approvereq <id> or /rejectreq <id> [reason] to review.")
-    await _reply_chunked(
-        update.effective_message,
+    await _render_screen(
+        update,
+        context,
         "\n".join(lines),
         reply_markup=_menu_button_markup(),
     )
@@ -780,15 +894,17 @@ async def review_reg_request_cmd(update: Update, context: ContextTypes.DEFAULT_T
     if not update.effective_user or not update.effective_message:
         return
     if not _is_admin(update):
-        await update.effective_message.reply_text(
-            "Admin access required.", reply_markup=_menu_button_markup()
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
         )
         return
     cmd_token = (update.effective_message.text or "").split()[0].lower()
     is_approve = cmd_token.startswith("/approve")
     req_id = _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
     if req_id is None or (is_approve and len(context.args) != 1):
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Usage: /approvereq <id> or /rejectreq <id> [reason]",
             reply_markup=_menu_button_markup(),
         )
@@ -804,7 +920,9 @@ async def review_reg_request_cmd(update: Update, context: ContextTypes.DEFAULT_T
         req_id, status, reviewer_id=update.effective_user.id, rejection_reason=reason
     )
     if reviewed is None:
-        await update.effective_message.reply_text(
+        await _render_screen(
+            update,
+            context,
             "Profile modification request not found or already reviewed.",
             reply_markup=_menu_button_markup(),
         )
@@ -818,9 +936,12 @@ async def review_reg_request_cmd(update: Update, context: ContextTypes.DEFAULT_T
         details=f"Profile request #{req_id} for {reviewed['full_name']} {status}"
         + (f" ({reason})" if reason else ""),
     )
-    await update.effective_message.reply_text(
+    await _render_screen(
+        update,
+        context,
         f"Profile modification request #{req_id} {status}.",
         reply_markup=_menu_button_markup(),
+        track=False,
     )
     await _finalize_reg_request_review(
         context.bot,
