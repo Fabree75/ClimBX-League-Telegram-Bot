@@ -34,12 +34,14 @@ from common import (
     ADDCHALLENGE_PHOTOS,
     ADDCHALLENGE_POINTS,
     ADDROUTE_CATEGORY,
+    ADDROUTE_DURATION,
     ADDROUTE_NAME,
     ADDROUTE_PHOTOS,
     ADDROUTE_POINTS,
     ADDROUTE_ZONE,
     ADDROUTESETTER_INPUT,
     CHALLENGE_REVIEW_REJECT_REASON,
+    DEFAULT_ROUTE_ACTIVE_DAYS,
     EDITCHALLENGE_DELETE_CONFIRM,
     EDITCHALLENGE_DESCRIPTION,
     EDITCHALLENGE_MENU,
@@ -53,6 +55,8 @@ from common import (
     EDITPROFILE_NAME,
     EDITPROFILE_USERNAME,
     EDITROUTE_CATEGORY,
+    EDITROUTE_DELETE_CONFIRM,
+    EDITROUTE_DURATION,
     EDITROUTE_MENU,
     EDITROUTE_NAME,
     EDITROUTE_PHOTOS,
@@ -61,6 +65,7 @@ from common import (
     EDITROUTE_ZONE,
     GUI_PROMPT_INPUT,
     MAX_MEDIA_GROUP_SIZE,
+    MAX_ROUTE_ACTIVE_DAYS,
     MAX_TELEGRAM_CAPTION_LENGTH,
     MAX_TELEGRAM_MESSAGE_LENGTH,
     MSG_COMMAND_FILTER,
@@ -92,7 +97,6 @@ from common import (
     _non_text_prompt,
     _parse_positive_int,
     _reply_chunked,
-    _routesetter_ids,
     _sanitize_single_line,
     _send_role_menus,
     _store,
@@ -133,6 +137,8 @@ from handlers.challenges import (
     reopen_challenge_submission_cmd,
     review_challenge_cmd,
     submit_challenge_entry_callback,
+    submit_challenge_noproof_callback,
+    submit_challenge_noproof_cmd,
     submit_challenge_select_callback,
     submit_challenge_select_text,
     submit_challenge_start,
@@ -186,6 +192,9 @@ from handlers.routes import (
     add_route_entry,
     addroute_category_callback,
     addroute_category_text,
+    addroute_duration_callback,
+    addroute_duration_skip,
+    addroute_duration_text,
     addroute_name,
     addroute_photos_callback,
     addroute_photos_done,
@@ -198,7 +207,10 @@ from handlers.routes import (
     edit_route_entry,
     editroute_category_callback,
     editroute_category_text,
+    editroute_delete_confirm_callback,
     editroute_done_cmd,
+    editroute_duration_callback,
+    editroute_duration_text,
     editroute_menu_callback,
     editroute_name_text,
     editroute_photos_callback,
@@ -237,16 +249,20 @@ LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "ADDROUTE_CATEGORY",
+    "ADDROUTE_DURATION",
     "ADDROUTE_NAME",
     "ADDROUTE_PHOTOS",
     "ADDROUTE_POINTS",
     "ADDROUTE_ZONE",
+    "DEFAULT_ROUTE_ACTIVE_DAYS",
     "EDITPROFILE_CONFIRM",
     "EDITPROFILE_EMAIL",
     "EDITPROFILE_MENU",
     "EDITPROFILE_NAME",
     "EDITPROFILE_USERNAME",
     "EDITROUTE_CATEGORY",
+    "EDITROUTE_DELETE_CONFIRM",
+    "EDITROUTE_DURATION",
     "EDITROUTE_MENU",
     "EDITROUTE_NAME",
     "EDITROUTE_PHOTOS",
@@ -257,6 +273,7 @@ __all__ = [
     "Challenge",
     "LeagueStore",
     "MAX_MEDIA_GROUP_SIZE",
+    "MAX_ROUTE_ACTIVE_DAYS",
     "MAX_TELEGRAM_CAPTION_LENGTH",
     "MAX_TELEGRAM_MESSAGE_LENGTH",
     "MSG_COMMAND_FILTER",
@@ -285,7 +302,6 @@ __all__ = [
     "_menu_button_markup",
     "_parse_positive_int",
     "_reply_chunked",
-    "_routesetter_ids",
     "_sanitize_single_line",
     "_send_role_menus",
     "_store",
@@ -311,7 +327,7 @@ async def _post_init(application: Application) -> None:
         BotCommand("challenges", "View climbing challenges"),
         BotCommand("challenge", "View full info & pictures of a challenge"),
         BotCommand("submit", "Submit video proof for a route"),
-        BotCommand("submitchallenge", "Submit video or photo proof for a challenge"),
+        BotCommand("submitchallenge", "Submit a challenge (video, photo, or without proof)"),
         BotCommand("withdraw", "Withdraw a pending submission"),
         BotCommand("leaderboard", "View league rankings"),
         BotCommand("profile", "View your personal score and completed climbs"),
@@ -546,6 +562,22 @@ def build_application(
                         ),
                     ),
                 ],
+                ADDROUTE_DURATION: [
+                    CallbackQueryHandler(
+                        addroute_duration_callback,
+                        pattern=r"^addroute:(dur:(default|permanent)|cancel)$",
+                    ),
+                    CommandHandler("skip", addroute_duration_skip, filters=MSG_COMMAND_FILTER),
+                    MessageHandler(text_msg, addroute_duration_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            f"Please enter a number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
+                            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), 'permanent', or tap a button above (or /cancel).",
+                            ADDROUTE_DURATION,
+                        ),
+                    ),
+                ],
                 ADDROUTE_ZONE: [
                     CallbackQueryHandler(addroute_zone_callback, pattern=r"^addroute:skipzone$"),
                     CommandHandler("skip", addroute_zone_skip, filters=MSG_COMMAND_FILTER),
@@ -625,6 +657,21 @@ def build_application(
                         ),
                     ),
                 ],
+                EDITROUTE_DURATION: [
+                    CallbackQueryHandler(
+                        editroute_duration_callback,
+                        pattern=r"^editroute:(dur:(default|permanent)|back)$",
+                    ),
+                    MessageHandler(text_msg, editroute_duration_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            f"Please enter a number of days (1 to {MAX_ROUTE_ACTIVE_DAYS}), "
+                            f"'default' ({DEFAULT_ROUTE_ACTIVE_DAYS} days), or 'permanent', or /cancel.",
+                            EDITROUTE_DURATION,
+                        ),
+                    ),
+                ],
                 EDITROUTE_ZONE: [
                     CallbackQueryHandler(
                         editroute_zone_callback, pattern=r"^editroute:(clearzone|back)$"
@@ -645,6 +692,19 @@ def build_application(
                         _non_text_prompt(
                             "Please send a picture (photo), or send /done when finished, or /cancel.",
                             EDITROUTE_PHOTOS,
+                        ),
+                    ),
+                ],
+                EDITROUTE_DELETE_CONFIRM: [
+                    CallbackQueryHandler(
+                        editroute_delete_confirm_callback,
+                        pattern=r"^editroute:(delete_confirm|delete_back)$",
+                    ),
+                    MessageHandler(
+                        MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
+                        _non_text_prompt(
+                            "Please tap Confirm Delete 🗑️ or Back ⬅️ above, or /cancel.",
+                            EDITROUTE_DELETE_CONFIRM,
                         ),
                     ),
                 ],
@@ -682,10 +742,17 @@ def build_application(
                     ),
                 ],
                 SUBMIT_CHALLENGE_PROOF: [
+                    CallbackQueryHandler(
+                        submit_challenge_noproof_callback,
+                        pattern=r"^subchal:(noproof|cancel)$",
+                    ),
+                    CommandHandler(
+                        "skip", submit_challenge_noproof_cmd, filters=MSG_COMMAND_FILTER
+                    ),
                     MessageHandler(
                         MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
                         receive_challenge_proof,
-                    )
+                    ),
                 ],
                 ADDCHALLENGE_NAME: [
                     MessageHandler(text_msg, addchallenge_name),
@@ -875,6 +942,23 @@ def build_application(
         .build()
     )
     application.bot_data["store"] = store
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"No `JobQueue` set up",
+            category=PTBUserWarning,
+        )
+        job_queue = application.job_queue
+    if job_queue is not None:
+        async def _expire_routes_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+            try:
+                count = _store(ctx).deactivate_expired_routes()
+                if count:
+                    LOGGER.info("Auto-deactivated %d expired route(s)", count)
+            except Exception:
+                LOGGER.exception("Error in periodic route expiration job")
+
+        job_queue.run_repeating(_expire_routes_job, interval=3600, first=60)
     application.add_handlers(
         [
             conversation,

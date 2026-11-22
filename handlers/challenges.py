@@ -364,6 +364,20 @@ def _parse_addchallenge_args(raw_args: str) -> Optional[tuple[str, int, Optional
     return None
 
 
+def _post_addchallenge_markup() -> InlineKeyboardMarkup:
+    """Buttons shown after publishing a challenge: All Challenges list + Open Menu."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🎯 All Challenges", callback_data="gui:cmd:challenges_all"
+                )
+            ],
+            [InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")],
+        ]
+    )
+
+
 def _format_challenge_published_message(
     challenge_id: int, points: int, photo_count: int
 ) -> str:
@@ -436,7 +450,7 @@ async def add_challenge_entry(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
     await update.effective_message.reply_text(
         _format_challenge_published_message(challenge_id, points, 0),
-        reply_markup=_menu_button_markup(),
+        reply_markup=_post_addchallenge_markup(),
     )
     return ConversationHandler.END
 
@@ -495,7 +509,7 @@ async def add_challenge_caption_entry(
     )
     await message.reply_text(
         _format_challenge_published_message(challenge_id, points, 1),
-        reply_markup=_menu_button_markup(),
+        reply_markup=_post_addchallenge_markup(),
     )
     return ConversationHandler.END
 
@@ -662,7 +676,7 @@ async def _finalize_addchallenge(
     )
     await message.reply_text(
         _format_challenge_published_message(challenge_id, pts_int, len(photos)),
-        reply_markup=_menu_button_markup(),
+        reply_markup=_post_addchallenge_markup(),
     )
     return ConversationHandler.END
 
@@ -1382,7 +1396,16 @@ def _challenge_proof_prompt(chal: Challenge) -> str:
     return (
         f"🎬 Send a video or photo proving you completed Challenge #{chal.id}: '{chal.name}' ({chal.points} pts)."
         f"{desc_block}\n"
-        "Send your video or photo proof now, or /cancel."
+        "Send your video or photo proof now, tap ✅ Submit Without Proof (or send /skip) if no visual proof is required, or /cancel."
+    )
+
+
+def _challenge_proof_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✅ Submit Without Proof", callback_data="subchal:noproof")],
+            [InlineKeyboardButton("Cancel ❌", callback_data="subchal:cancel")],
+        ]
     )
 
 
@@ -1411,7 +1434,10 @@ async def _validate_and_prepare_challenge_submission(
         )
         return ConversationHandler.END
     context.user_data["challenge_id"] = chal.id
-    await message.reply_text(_challenge_proof_prompt(chal))
+    await message.reply_text(
+        _challenge_proof_prompt(chal),
+        reply_markup=_challenge_proof_keyboard(),
+    )
     return SUBMIT_CHALLENGE_PROOF
 
 
@@ -1575,12 +1601,16 @@ def _format_challenge_submission_caption(
     points: int,
     status: str = "pending",
     rejection_reason: Optional[str] = None,
+    *,
+    media_type: str = "video",
 ) -> str:
     caption = (
         f"🎯 New Challenge Submission #{submission_id}\n"
         f"Student: {student_name} (ID: {student_id})\n"
         f"Challenge: #{challenge_id} {challenge_name} ({points} pts)"
     )
+    if media_type == "none":
+        caption += "\nProof: None (no visual proof attached)"
     if status != "pending":
         caption += f"\nStatus: {status.upper()}"
         if rejection_reason:
@@ -1635,6 +1665,7 @@ async def _send_challenge_submission_to_admin(
         points=points,
         status=status,
         rejection_reason=rejection_reason,
+        media_type=media_type,
     )
     keyboard = (
         _challenge_review_keyboard(submission_id, include_pending_nav=include_pending_nav)
@@ -1642,7 +1673,10 @@ async def _send_challenge_submission_to_admin(
         else None
     )
     is_caption = True
-    if media_type == "photo":
+    if media_type == "none":
+        sent = await bot.send_message(chat_id=admin_id, text=caption, reply_markup=keyboard)
+        is_caption = False
+    elif media_type == "photo":
         sent = await bot.send_photo(
             chat_id=admin_id,
             photo=proof_file_id,
@@ -1728,21 +1762,15 @@ async def send_pending_challenge_review_card(
             store.record_admin_challenge_review_message(sub_id, chat_id, msg_id, False)
 
 
-async def receive_challenge_proof(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+async def _create_and_notify_challenge_submission(
+    message: Any,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    proof_file_id: Optional[str],
+    media_type: str,
 ) -> int:
-    """Receive uploaded video or photo proof for a challenge, store it, and notify admins."""
-    if not update.effective_user or not update.effective_message:
+    if not update.effective_user:
         return ConversationHandler.END
-    message = update.effective_message
-    proof_info = _extract_challenge_proof_info(message)
-    if not proof_info:
-        await message.reply_text(
-            "Please send a video or photo proving your challenge completion, or /cancel."
-        )
-        return SUBMIT_CHALLENGE_PROOF
-
-    proof_file_id, media_type = proof_info
     store = _store(context)
     raw_challenge_id = context.user_data.pop("challenge_id", None)
     if raw_challenge_id is None:
@@ -1776,8 +1804,17 @@ async def receive_challenge_proof(
         target_id=submission_id,
         details=f"Challenge #{challenge_id} '{chal.name if chal else ''}' ({media_type})",
     )
+    if media_type == "none":
+        confirm_text = (
+            f"Challenge submission (#{submission_id}) sent without visual proof. "
+            "An admin will review your submission."
+        )
+    else:
+        confirm_text = (
+            f"Challenge proof submitted (#{submission_id}). An admin will review your submission."
+        )
     await message.reply_text(
-        f"Challenge proof submitted (#{submission_id}). An admin will review your submission.",
+        confirm_text,
         reply_markup=_menu_button_markup(),
     )
 
@@ -1799,7 +1836,7 @@ async def receive_challenge_proof(
                     challenge_id=chal.id,
                     challenge_name=chal.name,
                     points=chal.points,
-                    proof_file_id=proof_file_id,
+                    proof_file_id=proof_file_id or "",
                     media_type=media_type,
                     status="pending",
                 )
@@ -1812,6 +1849,65 @@ async def receive_challenge_proof(
                 LOGGER.warning("Could not send challenge proof preview to admin %s", admin_id)
 
     return ConversationHandler.END
+
+
+async def receive_challenge_proof(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Receive uploaded video or photo proof for a challenge, store it, and notify admins."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    message = update.effective_message
+    proof_info = _extract_challenge_proof_info(message)
+    if not proof_info:
+        await message.reply_text(
+            "Please send a video or photo proving your challenge completion, "
+            "tap ✅ Submit Without Proof (or send /skip) if no visual proof is required, or /cancel.",
+            reply_markup=_challenge_proof_keyboard(),
+        )
+        return SUBMIT_CHALLENGE_PROOF
+
+    proof_file_id, media_type = proof_info
+    return await _create_and_notify_challenge_submission(
+        message, update, context, proof_file_id, media_type
+    )
+
+
+async def submit_challenge_noproof_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle 'Submit Without Proof' or 'Cancel' inline buttons in SUBMIT_CHALLENGE_PROOF."""
+    query = update.callback_query
+    if not query or not query.message or not update.effective_user:
+        return ConversationHandler.END
+    data = query.data or ""
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    if data == "subchal:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await query.message.reply_text("Cancelled.", reply_markup=_menu_button_markup())
+        return ConversationHandler.END
+    if data == "subchal:noproof":
+        await query.answer("Submitting without proof...")
+        return await _create_and_notify_challenge_submission(
+            query.message, update, context, None, "none"
+        )
+    await query.answer("Invalid action.", show_alert=True)
+    return SUBMIT_CHALLENGE_PROOF
+
+
+async def submit_challenge_noproof_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Submit a challenge without visual proof via /skip during SUBMIT_CHALLENGE_PROOF."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    return await _create_and_notify_challenge_submission(
+        update.effective_message, update, context, None, "none"
+    )
 
 
 async def perform_withdraw_challenge(
@@ -1906,6 +2002,7 @@ async def _sync_admin_challenge_review_cards(
         challenge_name=str(submission["challenge_name"]),
         points=int(submission["points"]),
         status="pending",
+        media_type=str(submission["media_type"] or "video"),
     )
     updated_text = f"{base_caption}\n\nDecision: {decision_label}"
     for row in rows:

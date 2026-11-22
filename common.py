@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     ADDROUTE_CATEGORY,
     ADDROUTE_NAME,
     ADDROUTE_POINTS,
+    ADDROUTE_DURATION,
     ADDROUTE_ZONE,
     ADDROUTE_PHOTOS,
     EDITROUTE_SELECT,
@@ -35,8 +36,10 @@ if TYPE_CHECKING:
     EDITROUTE_NAME,
     EDITROUTE_CATEGORY,
     EDITROUTE_POINTS,
+    EDITROUTE_DURATION,
     EDITROUTE_ZONE,
     EDITROUTE_PHOTOS,
+    EDITROUTE_DELETE_CONFIRM,
     REVIEW_REJECT_REASON,
     GUI_PROMPT_INPUT,
     SUBMIT_CHALLENGE,
@@ -54,7 +57,10 @@ if TYPE_CHECKING:
     EDITCHALLENGE_DELETE_CONFIRM,
     CHALLENGE_REVIEW_REJECT_REASON,
     ADDROUTESETTER_INPUT,
-) = range(40)
+) = range(43)
+
+DEFAULT_ROUTE_ACTIVE_DAYS = 20
+MAX_ROUTE_ACTIVE_DAYS = 36500
 
 ROUTE_CATEGORIES: tuple[str, ...] = ("Arkose", "ENSTA gym", "Pan", "Outdoors")
 _CATEGORY_ALIASES: dict[str, str] = {
@@ -92,6 +98,7 @@ _CONVERSATION_DATA_KEYS = (
     "addroute_category",
     "addroute_name",
     "addroute_points",
+    "addroute_active_days",
     "addroute_zone_points",
     "addroute_photos",
     "editroute_id",
@@ -250,10 +257,6 @@ def _admin_ids() -> set[int]:
     return _parse_id_env("ADMIN_IDS")
 
 
-def _routesetter_ids() -> set[int]:
-    return _parse_id_env("ROUTESETTER_IDS")
-
-
 def _is_admin(update: Update) -> bool:
     return bool(update.effective_user and update.effective_user.id in _admin_ids())
 
@@ -261,17 +264,41 @@ def _is_admin(update: Update) -> bool:
 def _is_routesetter(
     update: Update, context: Optional[ContextTypes.DEFAULT_TYPE] = None
 ) -> bool:
-    """Returns True if the user is a routesetter in SQLite (primary) or ROUTESETTER_IDS (.env fallback)."""
-    if not update.effective_user:
+    """Returns True if the user is a routesetter in SQLite."""
+    if not update.effective_user or context is None:
         return False
     uid = update.effective_user.id
+    try:
+        return _store(context).is_routesetter(uid)
+    except Exception:
+        return False
+
+
+def _actor_display_name(
+    update: Update, context: Optional[ContextTypes.DEFAULT_TYPE] = None
+) -> Optional[str]:
+    """Returns a human-readable display name for the acting user."""
+    user = getattr(update, "effective_user", None)
+    if user is None:
+        return None
+    uid = int(user.id)
     if context is not None:
         try:
-            if _store(context).is_routesetter(uid):
-                return True
+            student = _store(context).get_student(uid)
+            if student is not None:
+                name = str(student["full_name"])
+                if student["username"]:
+                    return f"{name} (@{student['username']})"
+                return name
         except Exception:
             pass
-    return uid in _routesetter_ids()
+    full_name = getattr(user, "full_name", None) or getattr(user, "first_name", None)
+    tg_username = getattr(user, "username", None)
+    if full_name:
+        return f"{full_name} (@{tg_username})" if tg_username else str(full_name)
+    if tg_username:
+        return f"@{tg_username}"
+    return f"ID {uid}"
 
 
 def _can_manage_routes(

@@ -31,7 +31,6 @@ from common import (
     _menu_button_markup,
     _parse_positive_int,
     _reply_chunked,
-    _routesetter_ids,
     _routesetter_menu_keyboard,
     _send_role_menus,
     _store,
@@ -150,7 +149,7 @@ async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "1. Register once with /register using your <code>@polytechnique.edu</code> email (username is optional).\n"
         "2. Check active routes with /routes (or filter by location: Arkose, ENSTA gym, Pan, Outdoors) and bonus challenges with /challenges.\n"
         "3. Inspect full details &amp; pictures with <code>/route &lt;route_id&gt;</code> or <code>/challenge &lt;challenge_id&gt;</code>.\n"
-        "4. Submit proof with <code>/submit &lt;route_id&gt;</code> (video) or <code>/submitchallenge &lt;challenge_id&gt;</code> (video or photo).\n"
+        "4. Submit proof with <code>/submit &lt;route_id&gt;</code> (video) or <code>/submitchallenge &lt;challenge_id&gt;</code> (video, photo, or without visual proof when not needed).\n"
         "5. Once an admin approves your submission, points are added to /leaderboard!\n\n"
         "<b>Scoring, Partial (Zone) Points &amp; Challenges:</b>\n"
         "• <b>Top</b>: Awards the full route points.\n"
@@ -161,7 +160,7 @@ async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• <b>Start</b>: Establish a controlled start with both hands on the starting holds.\n"
         "• <b>Ascent</b>: Complete the route using only allowed holds (no off-route dabs).\n"
         "• <b>Finish</b>: Match both hands on the top hold with control for 2 seconds (or control the Zone hold for partial points).\n"
-        "• <b>Format</b>: Routes require a video (photos are not accepted for routes). Challenges accept both videos and photos.\n\n"
+        "• <b>Format</b>: Routes require a video (photos are not accepted for routes). Challenges accept videos, photos, or submitting without visual proof (admin approval is still required).\n\n"
         "<b>Profile &amp; Modifications:</b>\n"
         "• Use /editprofile to update your profile. Username changes apply immediately, whereas modifying your "
         "full name or email address requires admin approval.\n\n"
@@ -188,7 +187,7 @@ async def commands_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "• /challenges - List active challenges and your status (✅/⏳)\n"
             "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
             "• <code>/submit [route_id]</code> - Submit video proof for a route\n"
-            "• <code>/submitchallenge [challenge_id]</code> - Submit video or photo proof for a challenge\n"
+            "• <code>/submitchallenge [challenge_id]</code> - Submit a challenge (video, photo, or without proof)\n"
             "• <code>/withdraw &lt;route_id&gt;</code> - Cancel a pending route submission\n"
             "• <code>/withdrawchallenge &lt;challenge_id&gt;</code> - Cancel a pending challenge submission\n"
             "• /leaderboard - View competition rankings\n"
@@ -216,9 +215,9 @@ async def commands_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if _can_manage_routes(update, context):
         text += (
             "\n\n<b>🔧 Routesetter Commands:</b>\n"
-            "• <code>/addroute</code> - Guided route creation (category, name, points, zone, pictures)\n"
-            "• <code>/addroute &lt;name&gt; &lt;points&gt; [category]</code> - Quick route publish (attach photo optionally)\n"
-            "• <code>/editroute [route_id]</code> - Edit route fields, pictures, or active status\n"
+            "• <code>/addroute</code> - Guided route creation (category, name, points, active duration, zone, pictures)\n"
+            "• <code>/addroute &lt;name&gt; &lt;points&gt; [category]</code> - Quick route publish (20-day default; attach photo optionally)\n"
+            "• <code>/editroute [route_id]</code> - Edit route fields, active time, pictures, or active status\n"
             "• <code>/routes all [category]</code> - View all routes (including inactive)\n"
             "• <code>/addchallenge</code> - Guided challenge creation (name, description, points, pictures)\n"
             "• <code>/addchallenge &lt;name&gt; &lt;points&gt;</code> - Quick challenge publish\n"
@@ -266,7 +265,7 @@ async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"🛡️ Role: Admin{id_line}\n"
             f"{climber_note}\n\n"
             "Your capabilities include:\n"
-            "• Routesetter tools: /addroute, /editroute, /routes all, /addchallenge, /editchallenge (including delete), /challenges all\n"
+            "• Routesetter tools: /addroute, /editroute (including delete), /routes all, /addchallenge, /editchallenge (including delete), /challenges all\n"
             "• Submission moderation: /pending, /submissions, /submission <id>, /approve, /zone, /reject, /reopen, "
             "/challengesubmissions, /challengesubmission <id>, /approvechallenge, /rejectchallenge, /reopenchallenge\n"
             "• Role & audit management: /routesetters, /addroutesetter, /removeroutesetter, /logs\n"
@@ -615,7 +614,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Admin Routesetter Role Management (DB primary + .env ROUTESETTER_IDS fallback)
+# Admin Routesetter Role Management (in-bot SQLite only)
 # ---------------------------------------------------------------------------
 
 
@@ -624,16 +623,13 @@ def _format_routesetters_panel(
 ) -> tuple[str, InlineKeyboardMarkup]:
     store = _store(context)
     db_rows = store.list_routesetters()
-    env_ids = _routesetter_ids()
-    db_id_set = {int(r["telegram_id"]) for r in db_rows}
-    env_only_ids = sorted(env_ids - db_id_set)
 
     lines = ["🔧 Routesetters Management", ""]
     kb: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton("➕ Add Routesetter", callback_data="gui:cmd:addroutesetter")]
     ]
 
-    if not db_rows and not env_only_ids:
+    if not db_rows:
         lines.append("No routesetters configured yet (admins always have routesetter access).")
     else:
         for r in db_rows:
@@ -645,18 +641,10 @@ def _format_routesetters_panel(
             else:
                 label = f"ID {tid} (unregistered)"
                 btn_label = f"🗑️ Remove ID {tid}"
-            env_note = " [also in .env fallback]" if tid in env_ids else ""
-            lines.append(f"• {label}{env_note}")
+            lines.append(f"• {label}")
             kb.append(
                 [InlineKeyboardButton(btn_label[:56], callback_data=f"rs:remove:{tid}")]
             )
-        for tid in env_only_ids:
-            st = store.get_student(tid)
-            if st:
-                label = f"{st['full_name']} — ID {tid}"
-            else:
-                label = f"ID {tid}"
-            lines.append(f"• {label} [.env fallback — edit .env to remove]")
 
     lines.append(
         "\nUse /addroutesetter <telegram_id> or /removeroutesetter <telegram_id>, or the buttons below."
@@ -729,19 +717,11 @@ async def _revoke_routesetter_role(
 ) -> None:
     store = _store(context)
     removed = store.remove_routesetter(target_id)
-    in_env = target_id in _routesetter_ids()
     if not removed:
-        if in_env:
-            await message.reply_text(
-                f"User {target_id} is configured via the .env ROUTESETTER_IDS fallback (not in the bot database). "
-                "Remove them from .env to revoke their role.",
-                reply_markup=_menu_button_markup(),
-            )
-        else:
-            await message.reply_text(
-                f"User {target_id} is not a Routesetter.",
-                reply_markup=_menu_button_markup(),
-            )
+        await message.reply_text(
+            f"User {target_id} is not a Routesetter.",
+            reply_markup=_menu_button_markup(),
+        )
         return
 
     student = store.get_student(target_id)
@@ -754,24 +734,18 @@ async def _revoke_routesetter_role(
         target_id=target_id,
         details=f"Revoked routesetter role from {target_label}",
     )
-    env_warning = (
-        "\n⚠️ Note: This user is still listed in .env ROUTESETTER_IDS fallback."
-        if in_env
-        else ""
-    )
     await message.reply_text(
-        f"🗑️ Removed Routesetter role from {target_label}.{env_warning}",
+        f"🗑️ Removed Routesetter role from {target_label}.",
         reply_markup=_menu_button_markup(),
     )
-    if not in_env:
-        try:
-            await context.bot.send_message(
-                chat_id=target_id,
-                text="ℹ️ Your Routesetter role in ClimbX League has been removed by an admin.",
-                reply_markup=_menu_button_markup(),
-            )
-        except Exception:
-            LOGGER.debug("Could not notify user %s about removed routesetter role", target_id)
+    try:
+        await context.bot.send_message(
+            chat_id=target_id,
+            text="ℹ️ Your Routesetter role in ClimbX League has been removed by an admin.",
+            reply_markup=_menu_button_markup(),
+        )
+    except Exception:
+        LOGGER.debug("Could not notify user %s about removed routesetter role", target_id)
 
 
 async def addroutesetter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

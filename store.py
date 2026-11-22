@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import sqlite3
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from common import (
+    DEFAULT_ROUTE_ACTIVE_DAYS,
+    MAX_ROUTE_ACTIVE_DAYS,
     _compute_competition_ranks,
     _sanitize_single_line,
     normalize_route_category,
@@ -17,6 +20,16 @@ from common import (
 LOGGER = logging.getLogger(__name__)
 
 _UNSET = object()
+
+
+def _utc_now_str() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _utc_after_days_str(days: int) -> str:
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
 
 _STUDENT_COLS = (
     "telegram_id, full_name, username, COALESCE(username, full_name) AS display_name, "
@@ -35,6 +48,7 @@ _REG_REQUEST_SELECT = """
 """
 _ROUTE_SELECT = """
     SELECT r.id, r.name, r.points, r.active, r.category, r.zone_points,
+           r.created_by_id, r.created_by_name, r.created_at, r.expires_at,
            COUNT(rp.id) AS photo_count
     FROM routes r
     LEFT JOIN route_photos rp ON rp.route_id = r.id
@@ -81,6 +95,10 @@ class Route:
     category: Optional[str] = None
     photo_count: int = 0
     zone_points: Optional[int] = None
+    created_by_id: Optional[int] = None
+    created_by_name: Optional[str] = None
+    created_at: Optional[str] = None
+    expires_at: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +120,10 @@ def _row_to_route(row: sqlite3.Row) -> Route:
         category=str(row["category"]) if row["category"] is not None else None,
         photo_count=int(row["photo_count"]),
         zone_points=int(row["zone_points"]) if row["zone_points"] is not None else None,
+        created_by_id=int(row["created_by_id"]) if row["created_by_id"] is not None else None,
+        created_by_name=str(row["created_by_name"]) if row["created_by_name"] is not None else None,
+        created_at=str(row["created_at"]) if row["created_at"] is not None else None,
+        expires_at=str(row["expires_at"]) if row["expires_at"] is not None else None,
     )
 
 
@@ -181,7 +203,11 @@ class LeagueStore:
                 category TEXT
                     CHECK(category IS NULL OR category IN ('Arkose', 'ENSTA gym', 'Pan', 'Outdoors')),
                 zone_points INTEGER
-                    CHECK(zone_points IS NULL OR (zone_points > 0 AND zone_points < points))
+                    CHECK(zone_points IS NULL OR (zone_points > 0 AND zone_points < points)),
+                created_by_id INTEGER,
+                created_by_name TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TEXT
             );
             CREATE TABLE IF NOT EXISTS route_photos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -333,6 +359,14 @@ class LeagueStore:
             self._connection.execute("ALTER TABLE routes ADD COLUMN category TEXT")
         if "zone_points" not in route_cols:
             self._connection.execute("ALTER TABLE routes ADD COLUMN zone_points INTEGER")
+        if "created_by_id" not in route_cols:
+            self._connection.execute("ALTER TABLE routes ADD COLUMN created_by_id INTEGER")
+        if "created_by_name" not in route_cols:
+            self._connection.execute("ALTER TABLE routes ADD COLUMN created_by_name TEXT")
+        if "created_at" not in route_cols:
+            self._connection.execute("ALTER TABLE routes ADD COLUMN created_at TEXT")
+        if "expires_at" not in route_cols:
+            self._connection.execute("ALTER TABLE routes ADD COLUMN expires_at TEXT")
 
         sub_cols = self._table_columns("submissions")
         if "video_file_id" not in sub_cols and "photo_file_id" in sub_cols:
@@ -550,6 +584,21 @@ class LeagueStore:
         )
         self._connection.commit()
 
+    def deactivate_expired_routes(self, now: Optional[str] = None) -> int:
+        """Automatically deactivates any active route whose expires_at <= now (UTC)."""
+        cutoff = now if now is not None else _utc_now_str()
+        cursor = self._connection.execute(
+            """
+            UPDATE routes
+            SET active = 0
+            WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (cutoff,),
+        )
+        if cursor.rowcount > 0:
+            self._connection.commit()
+        return int(cursor.rowcount)
+
     def add_route(
         self,
         name: str,
@@ -557,6 +606,11 @@ class LeagueStore:
         category: Optional[str] = None,
         photos: Optional[Sequence[tuple[str, str] | str]] = None,
         zone_points: Optional[int] = None,
+        *,
+        created_by_id: Optional[int] = None,
+        created_by_name: Optional[str] = None,
+        active_days: Any = _UNSET,
+        expires_at: Any = _UNSET,
     ) -> int:
         cleaned_name = _sanitize_single_line(name)
         if not cleaned_name:
@@ -569,6 +623,25 @@ class LeagueStore:
         if zone_points is not None and (zone_points <= 0 or zone_points >= points):
             raise ValueError("zone_points must be between 1 and points - 1")
 
+        if expires_at is not _UNSET:
+            resolved_expires_at: Optional[str] = str(expires_at) if expires_at is not None else None
+        elif active_days is _UNSET:
+            resolved_expires_at = _utc_after_days_str(DEFAULT_ROUTE_ACTIVE_DAYS)
+        elif active_days is None:
+            resolved_expires_at = None
+        else:
+            days_int = int(active_days)
+            if days_int <= 0 or days_int > MAX_ROUTE_ACTIVE_DAYS:
+                raise ValueError(f"active_days must be between 1 and {MAX_ROUTE_ACTIVE_DAYS}")
+            resolved_expires_at = _utc_after_days_str(days_int)
+
+        cleaned_creator = (
+            _sanitize_single_line(created_by_name)
+            if created_by_name is not None and created_by_name.strip()
+            else None
+        )
+        creator_id = int(created_by_id) if created_by_id is not None else None
+
         validated_photos: list[tuple[str, str]] = []
         for item in photos or ():
             media_type, file_id = ("photo", item) if isinstance(item, str) else item
@@ -578,9 +651,23 @@ class LeagueStore:
                 raise ValueError("photo file_id cannot be empty")
             validated_photos.append((media_type, file_id.strip()))
 
+        created_at = _utc_now_str()
         cursor = self._connection.execute(
-            "INSERT INTO routes (name, points, category, zone_points) VALUES (?, ?, ?, ?)",
-            (cleaned_name, points, normalized_category, zone_points),
+            """
+            INSERT INTO routes
+                (name, points, category, zone_points, created_by_id, created_by_name, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cleaned_name,
+                points,
+                normalized_category,
+                zone_points,
+                creator_id,
+                cleaned_creator,
+                created_at,
+                resolved_expires_at,
+            ),
         )
         route_id = int(cursor.lastrowid)
         if validated_photos:
@@ -600,8 +687,10 @@ class LeagueStore:
         category: Any = _UNSET,
         zone_points: Any = _UNSET,
         active: Optional[bool] = None,
+        active_days: Any = _UNSET,
+        expires_at: Any = _UNSET,
     ) -> Optional[Route]:
-        """Updates any combination of route fields and returns the updated Route."""
+        """Updates any combination of route fields (excluding creator) and returns the updated Route."""
         route = self.get_route(route_id)
         if route is None:
             return None
@@ -634,10 +723,33 @@ class LeagueStore:
 
         new_active = route.active if active is None else bool(active)
 
+        if expires_at is not _UNSET:
+            new_expires_at: Optional[str] = str(expires_at) if expires_at is not None else None
+        elif active_days is not _UNSET:
+            if active_days is None:
+                new_expires_at = None
+            else:
+                days_int = int(active_days)
+                if days_int <= 0 or days_int > MAX_ROUTE_ACTIVE_DAYS:
+                    raise ValueError(
+                        f"active_days must be between 1 and {MAX_ROUTE_ACTIVE_DAYS}"
+                    )
+                new_expires_at = _utc_after_days_str(days_int)
+        else:
+            new_expires_at = route.expires_at
+            # If manually reactivating an expired route without setting a new duration,
+            # clear the past expiration so it stays active until explicitly changed/deactivated.
+            if (
+                active is True
+                and new_expires_at is not None
+                and new_expires_at <= _utc_now_str()
+            ):
+                new_expires_at = None
+
         self._connection.execute(
             """
             UPDATE routes
-            SET name = ?, points = ?, category = ?, zone_points = ?, active = ?
+            SET name = ?, points = ?, category = ?, zone_points = ?, active = ?, expires_at = ?
             WHERE id = ?
             """,
             (
@@ -646,11 +758,41 @@ class LeagueStore:
                 new_category,
                 new_zone,
                 1 if new_active else 0,
+                new_expires_at,
                 route_id,
             ),
         )
         self._connection.commit()
         return self.get_route(route_id)
+
+    def delete_route(self, route_id: int) -> Optional[dict[str, Any]]:
+        """Permanently deletes a route and all associated submissions, photos, and review messages."""
+        existing = self.get_route(route_id)
+        if existing is None:
+            return None
+        admin_msgs = list(
+            self._connection.execute(
+                """
+                SELECT arm.chat_id, arm.message_id, arm.is_caption
+                FROM admin_review_messages arm
+                JOIN submissions s ON s.id = arm.submission_id
+                WHERE s.route_id = ?
+                """,
+                (route_id,),
+            )
+        )
+        sub_cursor = self._connection.execute(
+            "DELETE FROM submissions WHERE route_id = ?", (route_id,)
+        )
+        deleted_submissions = int(sub_cursor.rowcount)
+        self._connection.execute("DELETE FROM route_photos WHERE route_id = ?", (route_id,))
+        self._connection.execute("DELETE FROM routes WHERE id = ?", (route_id,))
+        self._connection.commit()
+        return {
+            "route": existing,
+            "deleted_submissions": deleted_submissions,
+            "admin_messages": admin_msgs,
+        }
 
     def set_route_zone_points(self, route_id: int, zone_points: Optional[int]) -> bool:
         return self.update_route(route_id, zone_points=zone_points) is not None
@@ -702,6 +844,7 @@ class LeagueStore:
     def list_routes(
         self, active_only: bool = True, category: Optional[str] = None
     ) -> list[Route]:
+        self.deactivate_expired_routes()
         conditions: list[str] = []
         params: list[Any] = []
         if active_only:
@@ -717,6 +860,7 @@ class LeagueStore:
         return [_row_to_route(row) for row in self._connection.execute(query, params)]
 
     def get_route(self, route_id: int) -> Optional[Route]:
+        self.deactivate_expired_routes()
         row = self._connection.execute(
             f"{_ROUTE_SELECT} WHERE r.id = ? GROUP BY r.id",
             (route_id,),
@@ -1467,7 +1611,7 @@ class LeagueStore:
         self,
         telegram_id: int,
         challenge_id: int,
-        proof_file_id: str,
+        proof_file_id: Optional[str] = None,
         media_type: str = "video",
     ) -> int:
         challenge = self.get_challenge(challenge_id)
@@ -1478,16 +1622,20 @@ class LeagueStore:
             raise ValueError("already_approved")
         if existing == "pending":
             raise ValueError("already_pending")
-        if media_type not in {"video", "video_note", "document", "animation", "photo"}:
-            raise ValueError("invalid media_type")
-        if not proof_file_id or not proof_file_id.strip():
-            raise ValueError("proof_file_id cannot be empty")
+        if media_type == "none":
+            stored_file_id = ""
+        else:
+            if media_type not in {"video", "video_note", "document", "animation", "photo"}:
+                raise ValueError("invalid media_type")
+            if not proof_file_id or not proof_file_id.strip():
+                raise ValueError("proof_file_id cannot be empty")
+            stored_file_id = proof_file_id
         cursor = self._connection.execute(
             """
             INSERT INTO challenge_submissions (telegram_id, challenge_id, video_file_id, media_type)
             VALUES (?, ?, ?, ?)
             """,
-            (telegram_id, challenge_id, proof_file_id, media_type),
+            (telegram_id, challenge_id, stored_file_id, media_type),
         )
         self._connection.commit()
         return int(cursor.lastrowid)

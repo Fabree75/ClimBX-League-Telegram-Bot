@@ -20,19 +20,19 @@ Telegram bot for the climbing league at École Polytechnique. Students can regis
   - `/routes [category]` & `/route [route_id]`: Browse active routes grouped by location category (`Arkose`, `ENSTA gym`, `Pan`, `Outdoors`), full route details, pictures, and personal status (`✅ Completed`, `🔶 Zone`, `⏳ Pending review`).
   - `/challenges` & `/challenge [challenge_id]`: Browse active challenges, descriptions, points, pictures, and personal status (`✅ Completed`, `⏳ Pending review`).
   - `/submit [route_id]` & `/withdraw <route_id>`: Submit video proof for a route or withdraw a pending submission.
-  - `/submitchallenge [challenge_id]` & `/withdrawchallenge <challenge_id>`: Submit **video or photo** proof for a challenge or withdraw a pending submission.
+  - `/submitchallenge [challenge_id]` & `/withdrawchallenge <challenge_id>`: Submit **video, photo, or no visual proof** (still requires admin approval) for a challenge or withdraw a pending submission.
   - `/leaderboard`: View live standings (route + challenge points) with podium medals (`🥇, 🥈, 🥉`), tie-breaking, and personal rank summary.
   - `/role`, `/rules`, `/commands`, `/cancel`: Check active role, competition rules, role-filtered commands, or cancel an active action.
 
-- **Routesetter Flow (In-Bot `/routesetters` + optional `.env` `ROUTESETTER_IDS` fallback, & `ADMIN_IDS`)**:
-  - `/addroute` & `/editroute [route_id]`: Create and edit routes (category, name, points, optional zone points, pictures, active/inactive status).
+- **Routesetter Flow (Promoted In-Bot via `/routesetters`, & `ADMIN_IDS`)**:
+  - `/addroute` & `/editroute [route_id]`: Create and edit routes (category, name, points, active duration with 20-day default or Permanent, optional zone points, pictures, active/inactive status; records who added the route; admins can permanently delete routes).
   - `/addchallenge` & `/editchallenge [challenge_id]`: Create and edit challenges (name, optional description, points, optional pictures, activate/deactivate; admins can also permanently delete challenges).
   - `/routes all [category]` & `/challenges all`: View all routes or challenges including inactive ones.
 
 - **Admin Moderation, Role Management & Audit Logs (`ADMIN_IDS`)**:
   - **Unified Pending Submission Review GUI**: `/pending` (and `⏳ Pending` in Admin Menu) provides a paginated interactive review queue across both route and challenge submissions with clickable buttons, `▶️ Review Next Pending`, `🔄 Refresh`, and post-review `⏭️ Next Pending` navigation.
   - **Submission Commands**: `/submissions`, `/submission <id>`, `/approve`, `/zone`, `/reject`, `/reopen`, plus `/challengesubmissions`, `/challengesubmission <id>`, `/approvechallenge`, `/rejectchallenge`, `/reopenchallenge`.
-  - **Routesetter Role Management**: `/routesetters` (interactive GUI), `/addroutesetter <telegram_id>`, and `/removeroutesetter <telegram_id>` (backed by SQLite; `ROUTESETTER_IDS` in `.env` remains supported as an optional fallback).
+  - **Routesetter Role Management**: `/routesetters` (interactive GUI), `/addroutesetter <telegram_id>`, and `/removeroutesetter <telegram_id>` (managed exclusively in-bot via SQLite).
   - **Audit Logging**: `/logs [all|climber|routesetter|admin|<telegram_id>]` (and `📜 Logs` in Admin Menu) provides a filterable, paginated history of climber, routesetter, and admin actions with CSV export.
   - **Profile Requests, Export & Broadcast**: `/profilerequests`, `/approvereq`, `/rejectreq`, `/export` (standings CSV including challenges), and `/broadcast <message>`.
 
@@ -43,7 +43,7 @@ Telegram bot for the climbing league at École Polytechnique. Students can regis
    ```bash
    python -m pip install -r requirements.txt
    ```
-3. Copy `.env.example` to `.env` and configure `TELEGRAM_BOT_TOKEN`, `ADMIN_IDS`, and `ROUTESETTER_IDS`:
+3. Copy `.env.example` to `.env` and configure `TELEGRAM_BOT_TOKEN` and `ADMIN_IDS`:
    ```bash
    cp .env.example .env
    ```
