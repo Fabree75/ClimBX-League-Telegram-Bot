@@ -50,6 +50,7 @@ from common import (
     _render_screen,
     _sanitize_single_line,
     _store,
+    _track_ui_aux_messages,
     normalize_route_category,
 )
 from store import LeagueStore, Route
@@ -340,13 +341,16 @@ async def _send_route_details(
         return
 
     await _prepare_media_reply(update, context)
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    chat_id_int = chat_id if isinstance(chat_id, int) else None
     try:
         if len(photos) == 1:
             photo = photos[0]
             if photo["media_type"] == "document":
-                await message.reply_document(document=photo["file_id"])
+                sent = await message.reply_document(document=photo["file_id"])
             else:
-                await message.reply_photo(photo=photo["file_id"])
+                sent = await message.reply_photo(photo=photo["file_id"])
+            _track_ui_aux_messages(context, sent, fallback_chat_id=chat_id_int)
         else:
             media_types = {p["media_type"] for p in photos}
             if len(media_types) == 1:
@@ -359,13 +363,15 @@ async def _send_route_details(
                         else InputMediaPhoto(media=item["file_id"])
                         for item in batch
                     ]
-                    await message.reply_media_group(media=media_items)
+                    sent = await message.reply_media_group(media=media_items)
+                    _track_ui_aux_messages(context, sent, fallback_chat_id=chat_id_int)
             else:
                 for item in photos:
                     if item["media_type"] == "document":
-                        await message.reply_document(document=item["file_id"])
+                        sent = await message.reply_document(document=item["file_id"])
                     else:
-                        await message.reply_photo(photo=item["file_id"])
+                        sent = await message.reply_photo(photo=item["file_id"])
+                    _track_ui_aux_messages(context, sent, fallback_chat_id=chat_id_int)
         await _render_screen(
             update,
             context,

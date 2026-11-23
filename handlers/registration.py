@@ -368,14 +368,29 @@ def _format_editprofile_menu_text(
     existing: sqlite3.Row,
     context: ContextTypes.DEFAULT_TYPE,
     pending_req: Optional[sqlite3.Row],
+    *,
+    is_admin: bool = False,
 ) -> str:
     draft_name = str(context.user_data.get("editprof_full_name") or existing["full_name"])
     draft_user = context.user_data.get("editprof_username")
     draft_email = str(context.user_data.get("editprof_email") or existing["email"])
 
-    name_tag = " (modified — requires admin approval)" if draft_name != existing["full_name"] else ""
-    user_tag = " (modified)" if draft_user != existing["username"] else ""
-    email_tag = " (modified — requires admin approval)" if draft_email != existing["email"] else ""
+    if is_admin:
+        name_tag = " (modified)" if draft_name != existing["full_name"] else ""
+        user_tag = " (modified)" if draft_user != existing["username"] else ""
+        email_tag = " (modified)" if draft_email != existing["email"] else ""
+        info_note = (
+            "ℹ️ As an admin, all profile changes (full name, username, and email) "
+            "are applied immediately after confirmation."
+        )
+    else:
+        name_tag = " (modified — requires admin approval)" if draft_name != existing["full_name"] else ""
+        user_tag = " (modified)" if draft_user != existing["username"] else ""
+        email_tag = " (modified — requires admin approval)" if draft_email != existing["email"] else ""
+        info_note = (
+            "ℹ️ Username updates are applied immediately after confirmation. "
+            "Modifying your Full Name or Email requires admin approval."
+        )
 
     lines = [
         "✏️ Edit Your Climber Profile",
@@ -383,10 +398,9 @@ def _format_editprofile_menu_text(
         f"• Username: {_format_username_display(draft_user)}{user_tag}",
         f"• Email: {draft_email}{email_tag}",
         "",
-        "ℹ️ Username updates are applied immediately after confirmation. "
-        "Modifying your Full Name or Email requires admin approval.",
+        info_note,
     ]
-    if pending_req is not None:
+    if pending_req is not None and not is_admin:
         lines.append(
             f"\n⏳ Pending Admin Request #{pending_req['id']}: "
             f"{pending_req['full_name']} ({_format_short_username(pending_req['username'])}, {pending_req['email']})"
@@ -439,7 +453,9 @@ async def _send_editprofile_menu(
     await _render_screen(
         update,
         context,
-        _format_editprofile_menu_text(existing, context, pending_req),
+        _format_editprofile_menu_text(
+            existing, context, pending_req, is_admin=_is_admin(update)
+        ),
         reply_markup=_editprofile_menu_keyboard(context),
     )
     return EDITPROFILE_MENU
@@ -530,26 +546,38 @@ async def editprofile_menu_callback(
         return EDITPROFILE_USERNAME
 
     if data in {"editprof:field:name", "editprof:field:email"}:
-        pending_req = store.get_pending_registration_request(user_id)
-        if pending_req is not None:
-            await query.answer(
-                f"You already have a pending profile request (#{pending_req['id']}) awaiting admin review.",
-                show_alert=True,
-            )
-            return EDITPROFILE_MENU
+        is_admin = _is_admin(update)
+        if not is_admin:
+            pending_req = store.get_pending_registration_request(user_id)
+            if pending_req is not None:
+                await query.answer(
+                    f"You already have a pending profile request (#{pending_req['id']}) awaiting admin review.",
+                    show_alert=True,
+                )
+                return EDITPROFILE_MENU
         await query.answer()
         if data == "editprof:field:name":
+            name_prompt = (
+                "✏️ Send your new full name (or /cancel):"
+                if is_admin
+                else "✏️ Send the new full name you want to request (or /cancel):"
+            )
             await _render_screen(
                 update,
                 context,
-                "✏️ Send the new full name you want to request (or /cancel):",
+                name_prompt,
                 reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
             )
             return EDITPROFILE_NAME
+        email_prompt = (
+            "📧 Send your new École Polytechnique email address (name@polytechnique.edu) (or /cancel):"
+            if is_admin
+            else "📧 Send the new École Polytechnique email address (name@polytechnique.edu) you want to request (or /cancel):"
+        )
         await _render_screen(
             update,
             context,
-            "📧 Send the new École Polytechnique email address (name@polytechnique.edu) you want to request (or /cancel):",
+            email_prompt,
             reply_markup=_nav_markup(back_cb="editprof:back", cancel_cb="editprof:cancel"),
         )
         return EDITPROFILE_EMAIL
@@ -567,7 +595,12 @@ async def editprofile_menu_callback(
             await query.answer("You haven't changed any fields yet.", show_alert=True)
             return EDITPROFILE_MENU
 
-        if (name_changed or email_changed) and store.get_pending_registration_request(user_id) is not None:
+        is_admin = _is_admin(update)
+        if (
+            not is_admin
+            and (name_changed or email_changed)
+            and store.get_pending_registration_request(user_id) is not None
+        ):
             await query.answer(
                 "You already have a pending Full Name / Email request awaiting admin approval.",
                 show_alert=True,
@@ -576,7 +609,11 @@ async def editprofile_menu_callback(
 
         await query.answer()
 
-        if name_changed or email_changed:
+        if is_admin:
+            action_note = (
+                "ℹ️ As an admin, confirming will save your updated profile immediately."
+            )
+        elif name_changed or email_changed:
             action_note = (
                 "⚠️ Warning: Your full name and email address cannot be freely modified. "
                 "Confirming will submit these changes as a request to the admins for approval."
@@ -730,6 +767,29 @@ async def editprofile_confirm_callback(
             update,
             context,
             f"✅ Profile updated! Your leaderboard username is now {u_label}.",
+            reply_markup=_menu_button_markup(),
+            track=False,
+        )
+        return ConversationHandler.END
+
+    if _is_admin(update):
+        store.register_student(user_id, draft_name, draft_email, username=draft_user)
+        _log_action(
+            update,
+            context,
+            "edit_profile_admin_direct",
+            target_type="user",
+            target_id=user_id,
+            details=f"Admin updated profile directly: {draft_name} ({_format_short_username(draft_user)}, {draft_email})",
+        )
+        await query.answer("Profile updated!")
+        await _render_screen(
+            update,
+            context,
+            "✅ Profile updated!\n"
+            f"• Full Name: {draft_name}\n"
+            f"• Username: {_format_username_display(draft_user)}\n"
+            f"• Email: {draft_email}",
             reply_markup=_menu_button_markup(),
             track=False,
         )

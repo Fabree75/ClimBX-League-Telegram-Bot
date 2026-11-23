@@ -292,16 +292,64 @@ def _track_ui_message(
         user_data["_ui_msg"] = (chat_id, msg_id)
 
 
+def _track_ui_aux_messages(
+    context: ContextTypes.DEFAULT_TYPE,
+    sent_messages: Any,
+    *,
+    fallback_chat_id: Optional[int] = None,
+) -> None:
+    """Record auxiliary media messages (e.g. route/challenge pictures) to delete on next screen."""
+    user_data = getattr(context, "user_data", None)
+    if not isinstance(user_data, dict) or sent_messages is None:
+        return
+    items = (
+        list(sent_messages)
+        if isinstance(sent_messages, (list, tuple))
+        else [sent_messages]
+    )
+    aux_list = user_data.get("_ui_aux_msgs")
+    if not isinstance(aux_list, list):
+        aux_list = []
+        user_data["_ui_aux_msgs"] = aux_list
+    for sent in items:
+        msg_id = getattr(sent, "message_id", None)
+        chat_obj = getattr(sent, "chat", None)
+        chat_id = getattr(chat_obj, "id", None)
+        if not isinstance(chat_id, int):
+            chat_id = fallback_chat_id
+        if isinstance(chat_id, int) and isinstance(msg_id, int):
+            aux_list.append((chat_id, msg_id))
+
+
 async def _delete_tracked_ui_message(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: Optional[int],
     *,
     exclude_message_id: Optional[int] = None,
 ) -> None:
-    """Best-effort delete (or strip buttons from) the previously tracked ephemeral UI message."""
+    """Best-effort delete (or strip buttons from) the previously tracked ephemeral UI message & aux media."""
     user_data = getattr(context, "user_data", None)
     if not isinstance(user_data, dict):
         return
+    bot = getattr(context, "bot", None)
+
+    aux_msgs = user_data.pop("_ui_aux_msgs", None)
+    if isinstance(aux_msgs, list) and bot is not None:
+        for entry in aux_msgs:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                continue
+            aux_chat_id, aux_msg_id = entry
+            if not isinstance(aux_chat_id, int) or not isinstance(aux_msg_id, int):
+                continue
+            if chat_id is not None and aux_chat_id != chat_id:
+                continue
+            if exclude_message_id is not None and aux_msg_id == exclude_message_id:
+                continue
+            try:
+                await bot.delete_message(chat_id=aux_chat_id, message_id=aux_msg_id)
+            except Exception:
+                pass
+
     prev = user_data.pop("_ui_msg", None)
     if not isinstance(prev, tuple) or len(prev) != 2:
         return
@@ -312,7 +360,6 @@ async def _delete_tracked_ui_message(
         return
     if exclude_message_id is not None and prev_msg_id == exclude_message_id:
         return
-    bot = getattr(context, "bot", None)
     if bot is None:
         return
     try:

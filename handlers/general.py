@@ -170,82 +170,141 @@ async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
-async def commands_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display role-filtered slash commands (/commands)."""
-    if not update.effective_message:
-        return
+def _get_allowed_commands_pages(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> list[tuple[str, str, str]]:
+    """Return ordered list of (key, tab_label, body_html) command pages the user is allowed to see."""
+    pages: list[tuple[str, str, str]] = []
     if _is_registered(update, context):
-        text = (
-            "⌨️ <b>ClimbX League Commands</b>\n\n"
-            "<b>🧗 Climber Commands:</b>\n"
-            "• /menu - Open the interactive GUI menus\n"
-            "• /profile - View your personal stats, routes, and challenges\n"
-            "• /editprofile - Edit your username or request a full name/email change\n"
-            "• <code>/routes [category]</code> - List active routes and your status (✅/🔶/⏳)\n"
-            "• <code>/route [route_id]</code> - View full route info &amp; pictures\n"
-            "• /challenges - List active challenges and your status (✅/⏳)\n"
-            "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
-            "• <code>/submit [route_id]</code> - Submit video proof for a route\n"
-            "• <code>/submitchallenge [challenge_id]</code> - Submit a challenge (video, photo, or without proof)\n"
-            "• <code>/withdraw &lt;route_id&gt;</code> - Cancel a pending route submission\n"
-            "• <code>/withdrawchallenge &lt;challenge_id&gt;</code> - Cancel a pending challenge submission\n"
-            "• /leaderboard - View competition rankings\n"
-            "• /role - View your current role &amp; permissions\n"
-            "• /rules - View competition rules &amp; proof requirements\n"
-            "• /commands - View this command reference\n"
-            "• /cancel - Cancel an ongoing action"
+        pages.append(
+            (
+                "climber",
+                "🧗 Climber",
+                "<b>🧗 Climber Commands:</b>\n"
+                "• /menu - Open the interactive GUI menus\n"
+                "• /profile - View your personal stats, routes, and challenges\n"
+                "• /editprofile - Edit your username or request a full name/email change\n"
+                "• <code>/routes [category]</code> - List active routes and your status (✅/🔶/⏳)\n"
+                "• <code>/route [route_id]</code> - View full route info &amp; pictures\n"
+                "• /challenges - List active challenges and your status (✅/⏳)\n"
+                "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
+                "• <code>/submit [route_id]</code> - Submit video proof for a route\n"
+                "• <code>/submitchallenge [challenge_id]</code> - Submit a challenge (video, photo, or without proof)\n"
+                "• <code>/withdraw &lt;route_id&gt;</code> - Cancel a pending route submission\n"
+                "• <code>/withdrawchallenge &lt;challenge_id&gt;</code> - Cancel a pending challenge submission\n"
+                "• /leaderboard - View competition rankings\n"
+                "• /role - View your current role &amp; permissions\n"
+                "• /rules - View competition rules &amp; proof requirements\n"
+                "• /commands - View this command reference\n"
+                "• /cancel - Cancel an ongoing action",
+            )
         )
     else:
-        text = (
-            "⌨️ <b>ClimbX League Commands</b>\n\n"
-            "<b>👤 Unregistered Commands:</b>\n"
-            "• /menu - Open the interactive GUI menu\n"
-            "• /register - Register with your @polytechnique.edu email to unlock Climber features\n"
-            "• <code>/routes [category]</code> - Browse active climbing routes\n"
-            "• <code>/route [route_id]</code> - View full route info &amp; pictures\n"
-            "• /challenges - Browse active climbing challenges\n"
-            "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
-            "• /leaderboard - View competition rankings\n"
-            "• /role - View your current role &amp; permissions\n"
-            "• /rules - View competition rules &amp; proof requirements\n"
-            "• /commands - View this command reference\n"
-            "• /cancel - Cancel an ongoing action"
+        pages.append(
+            (
+                "unregistered",
+                "👤 Guest",
+                "<b>👤 Unregistered Commands:</b>\n"
+                "• /menu - Open the interactive GUI menu\n"
+                "• /register - Register with your @polytechnique.edu email to unlock Climber features\n"
+                "• <code>/routes [category]</code> - Browse active climbing routes\n"
+                "• <code>/route [route_id]</code> - View full route info &amp; pictures\n"
+                "• /challenges - Browse active climbing challenges\n"
+                "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
+                "• /leaderboard - View competition rankings\n"
+                "• /role - View your current role &amp; permissions\n"
+                "• /rules - View competition rules &amp; proof requirements\n"
+                "• /commands - View this command reference\n"
+                "• /cancel - Cancel an ongoing action",
+            )
         )
     if _can_manage_routes(update, context):
-        text += (
-            "\n\n<b>🔧 Routesetter Commands:</b>\n"
-            "• <code>/addroute</code> - Guided route creation (category, name, points, active duration, zone, pictures)\n"
-            "• <code>/addroute &lt;name&gt; &lt;points&gt; [category]</code> - Quick route publish (20-day default; attach photo optionally)\n"
-            "• <code>/editroute [route_id]</code> - Edit route fields, active time, pictures, or active status\n"
-            "• <code>/routes all [category]</code> - View all routes (including inactive)\n"
-            "• <code>/addchallenge</code> - Guided challenge creation (name, description, points, pictures)\n"
-            "• <code>/addchallenge &lt;name&gt; &lt;points&gt;</code> - Quick challenge publish\n"
-            "• <code>/editchallenge [challenge_id]</code> - Edit challenge fields, pictures, or active status\n"
-            "• <code>/challenges all</code> - View all challenges (including inactive)"
+        pages.append(
+            (
+                "routesetter",
+                "🔧 Routesetter",
+                "<b>🔧 Routesetter Commands:</b>\n"
+                "• <code>/addroute</code> - Guided route creation (category, name, points, active duration, zone, pictures)\n"
+                "• <code>/addroute &lt;name&gt; &lt;points&gt; [category]</code> - Quick route publish (20-day default; attach photo optionally)\n"
+                "• <code>/editroute [route_id]</code> - Edit route fields, active time, pictures, or active status\n"
+                "• <code>/routes all [category]</code> - View all routes (including inactive)\n"
+                "• <code>/addchallenge</code> - Guided challenge creation (name, description, points, pictures)\n"
+                "• <code>/addchallenge &lt;name&gt; &lt;points&gt;</code> - Quick challenge publish\n"
+                "• <code>/editchallenge [challenge_id]</code> - Edit challenge fields, pictures, or active status\n"
+                "• <code>/challenges all</code> - View all challenges (including inactive)",
+            )
         )
     if _is_admin(update):
-        text += (
-            "\n\n<b>🛡️ Admin Commands:</b>\n"
-            "• /pending - Interactive review GUI for pending route &amp; challenge submissions\n"
-            "• <code>/submissions [all|pending|approved|zone|rejected]</code> - List route submissions\n"
-            "• <code>/submission &lt;id&gt;</code> - View route submission &amp; inline review buttons\n"
-            "• <code>/approve &lt;id&gt;</code> / <code>/zone &lt;id&gt;</code> / <code>/reject &lt;id&gt; [reason]</code> / <code>/reopen &lt;id&gt;</code>\n"
-            "• <code>/challengesubmissions [all|pending|approved|rejected]</code> - List challenge submissions\n"
-            "• <code>/challengesubmission &lt;id&gt;</code> - View challenge submission &amp; inline review buttons\n"
-            "• <code>/approvechallenge &lt;id&gt;</code> / <code>/rejectchallenge &lt;id&gt; [reason]</code> / <code>/reopenchallenge &lt;id&gt;</code>\n"
-            "• /routesetters, <code>/addroutesetter &lt;id&gt;</code>, <code>/removeroutesetter &lt;id&gt;</code> - Manage routesetter roles\n"
-            "• <code>/logs [all|climber|routesetter|admin|user_id]</code> - View audit logs of past actions\n"
-            "• /profilerequests, <code>/approvereq &lt;id&gt;</code>, <code>/rejectreq &lt;id&gt; [reason]</code>\n"
-            "• /export - Export standings as CSV\n"
-            "• <code>/broadcast &lt;message&gt;</code> - Send an announcement to all registered climbers"
+        pages.append(
+            (
+                "admin",
+                "🛡️ Admin",
+                "<b>🛡️ Admin Commands:</b>\n"
+                "• /pending - Interactive review GUI for pending route &amp; challenge submissions\n"
+                "• <code>/submissions [all|pending|approved|zone|rejected]</code> - List route submissions\n"
+                "• <code>/submission &lt;id&gt;</code> - View route submission &amp; inline review buttons\n"
+                "• <code>/approve &lt;id&gt;</code> / <code>/zone &lt;id&gt;</code> / <code>/reject &lt;id&gt; [reason]</code> / <code>/reopen &lt;id&gt;</code>\n"
+                "• <code>/challengesubmissions [all|pending|approved|rejected]</code> - List challenge submissions\n"
+                "• <code>/challengesubmission &lt;id&gt;</code> - View challenge submission &amp; inline review buttons\n"
+                "• <code>/approvechallenge &lt;id&gt;</code> / <code>/rejectchallenge &lt;id&gt; [reason]</code> / <code>/reopenchallenge &lt;id&gt;</code>\n"
+                "• /routesetters, <code>/addroutesetter &lt;id&gt;</code>, <code>/removeroutesetter &lt;id&gt;</code> - Manage routesetter roles\n"
+                "• <code>/logs [all|climber|routesetter|admin|user_id]</code> - View audit logs of past actions\n"
+                "• /profilerequests, <code>/approvereq &lt;id&gt;</code>, <code>/rejectreq &lt;id&gt; [reason]</code>\n"
+                "• /export - Export standings as CSV\n"
+                "• <code>/broadcast &lt;message&gt;</code> - Send an announcement to all registered climbers",
+            )
         )
+    return pages
+
+
+def _build_commands_page(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 0,
+) -> tuple[str, InlineKeyboardMarkup, int]:
+    """Build (html_text, InlineKeyboardMarkup, clamped_page) for paged /commands."""
+    pages = _get_allowed_commands_pages(update, context)
+    page_idx = max(0, min(int(page), len(pages) - 1))
+    _key, _tab, body = pages[page_idx]
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(pages) > 1:
+        text = f"⌨️ <b>ClimbX League Commands (Page {page_idx + 1}/{len(pages)})</b>\n\n{body}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"• {tab} •" if i == page_idx else tab,
+                    callback_data=f"gui:commands:{i}",
+                )
+                for i, (_k, tab, _b) in enumerate(pages)
+            ]
+        )
+    else:
+        text = f"⌨️ <b>ClimbX League Commands</b>\n\n{body}"
+    rows.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
+    return text, InlineKeyboardMarkup(rows), page_idx
+
+
+async def _send_commands_page(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    page: int = 0,
+) -> None:
+    text, markup, _idx = _build_commands_page(update, context, page=page)
     await _render_screen(
         update,
         context,
         text,
         parse_mode="HTML",
-        reply_markup=_menu_button_markup(),
+        reply_markup=markup,
     )
+
+
+async def commands_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Display paged role-filtered slash commands (/commands)."""
+    if not update.effective_message:
+        return
+    await _send_commands_page(update, context, page=0)
 
 
 async def role_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1328,6 +1387,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         requested_page = int(parts[2])
         await query.answer()
         await _send_role_menus(query.message, update, context, page=requested_page)
+        return
+
+    if len(parts) == 3 and parts[0] == "gui" and parts[1] == "commands":
+        if not parts[2].isascii() or not parts[2].isdigit():
+            await query.answer("Invalid commands page.", show_alert=True)
+            return
+        requested_page = int(parts[2])
+        await query.answer()
+        await _send_commands_page(update, context, page=requested_page)
         return
 
     if len(parts) < 3 or parts[0] != "gui":
