@@ -51,6 +51,7 @@ from common import (
     _sanitize_single_line,
     _store,
     _track_ui_aux_messages,
+    _with_menu_button,
     normalize_route_category,
 )
 from store import LeagueStore, Route
@@ -197,11 +198,17 @@ async def routes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
 
     lines.append("Tip: Use /route <id> for full details & pictures, or /routes <category> to filter.")
+    info_cb = "gui:cmd:route_all" if show_all else "gui:cmd:route"
+    reply_markup = _with_menu_button(
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔍 Route Info", callback_data=info_cb)]]
+        )
+    )
     await _render_screen(
         update,
         context,
         "\n".join(lines),
-        reply_markup=_menu_button_markup(),
+        reply_markup=reply_markup,
     )
 
 
@@ -332,12 +339,21 @@ async def _send_route_details(
         )
         return
 
+    route: Route = details["route"]
+    list_cb = (
+        "gui:cmd:routes_all"
+        if (not route.active and _can_manage_routes(update, context))
+        else "gui:cmd:routes"
+    )
+    markup = _with_menu_button(
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🧗 All Routes", callback_data=list_cb)]]
+        )
+    )
     info_text = _format_route_details_text(details, store=store, user_id=user_id)
     photos = details["photos"]
     if not photos:
-        await _render_screen(
-            update, context, info_text, reply_markup=_menu_button_markup()
-        )
+        await _render_screen(update, context, info_text, reply_markup=markup)
         return
 
     await _prepare_media_reply(update, context)
@@ -376,7 +392,7 @@ async def _send_route_details(
             update,
             context,
             info_text,
-            reply_markup=_menu_button_markup(),
+            reply_markup=markup,
             track=True,
             delete_previous=False,
             force_new=True,
@@ -387,7 +403,7 @@ async def _send_route_details(
             update,
             context,
             f"{info_text}\n\n⚠️ Could not load route picture(s).",
-            reply_markup=_menu_button_markup(),
+            reply_markup=markup,
             track=True,
             delete_previous=False,
             force_new=True,
@@ -399,13 +415,21 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not update.effective_message:
         return
     store = _store(context)
-    if not context.args:
-        active_routes = store.list_routes(active_only=True)
-        if not active_routes:
+    args = list(context.args or [])
+    show_all = False
+    if len(args) == 1 and args[0].lower() == "all":
+        show_all = _can_manage_routes(update, context)
+        args = []
+
+    if not args:
+        picker_routes = store.list_routes(active_only=not show_all)
+        if not picker_routes:
             await _render_screen(
                 update,
                 context,
-                "No active routes have been published yet.",
+                "No routes have been published yet."
+                if show_all
+                else "No active routes have been published yet.",
                 reply_markup=_menu_button_markup(),
             )
             return
@@ -414,12 +438,17 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 InlineKeyboardButton(
                     f"#{r.id} {r.name} ({r.points} pts"
                     + (f" · {r.category}" if r.category else "")
+                    + ("" if r.active else " · Inactive")
                     + ")",
                     callback_data=f"route:view:{r.id}",
                 )
             ]
-            for r in active_routes[:25]
+            for r in picker_routes[:25]
         ]
+        list_cb = "gui:cmd:routes_all" if show_all else "gui:cmd:routes"
+        keyboard.append(
+            [InlineKeyboardButton("🧗 All Routes", callback_data=list_cb)]
+        )
         keyboard.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
         await _render_screen(
             update,
@@ -429,8 +458,8 @@ async def route_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    route_id = _parse_positive_int(context.args[0], strip_hash=True)
-    if route_id is None or len(context.args) > 1:
+    route_id = _parse_positive_int(args[0], strip_hash=True)
+    if route_id is None or len(args) > 1:
         await _render_screen(
             update,
             context,

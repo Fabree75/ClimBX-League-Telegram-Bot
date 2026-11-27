@@ -142,11 +142,17 @@ async def challenges_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     lines.append(
         "Tip: Use /challenge <id> for full details & pictures, or /submitchallenge <id> to submit proof."
     )
+    info_cb = "gui:cmd:challenge_all" if show_all else "gui:cmd:challenge"
+    reply_markup = _with_menu_button(
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔎 Challenge Info", callback_data=info_cb)]]
+        )
+    )
     await _render_screen(
         update,
         context,
         "\n".join(lines),
-        reply_markup=_menu_button_markup(),
+        reply_markup=reply_markup,
     )
 
 
@@ -216,21 +222,22 @@ async def _send_challenge_details(
         and chal.active
         and details["user_status"] not in {"approved", "pending"}
     )
-    markup = (
-        _with_menu_button(
-            InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "🎬 Submit Proof", callback_data=f"subchal:start:{chal.id}"
-                        )
-                    ]
-                ]
-            )
-        )
-        if can_submit
-        else _menu_button_markup()
+    list_cb = (
+        "gui:cmd:challenges_all"
+        if (not chal.active and _can_manage_routes(update, context))
+        else "gui:cmd:challenges"
     )
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_submit:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🎬 Submit Proof", callback_data=f"subchal:start:{chal.id}"
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("🎯 All Challenges", callback_data=list_cb)])
+    markup = _with_menu_button(InlineKeyboardMarkup(rows))
 
     photos = details["photos"]
     if not photos:
@@ -296,25 +303,39 @@ async def challenge_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not update.effective_message:
         return
     store = _store(context)
-    if not context.args:
-        active_challenges = store.list_challenges(active_only=True)
-        if not active_challenges:
+    args = list(context.args or [])
+    show_all = False
+    if len(args) == 1 and args[0].lower() == "all":
+        show_all = _can_manage_routes(update, context)
+        args = []
+
+    if not args:
+        picker_challenges = store.list_challenges(active_only=not show_all)
+        if not picker_challenges:
             await _render_screen(
                 update,
                 context,
-                "No active challenges have been published yet.",
+                "No challenges have been published yet."
+                if show_all
+                else "No active challenges have been published yet.",
                 reply_markup=_menu_button_markup(),
             )
             return
         keyboard = [
             [
                 InlineKeyboardButton(
-                    f"#{c.id} {c.name} ({c.points} pts)",
+                    f"#{c.id} {c.name} ({c.points} pts"
+                    + ("" if c.active else " · Inactive")
+                    + ")",
                     callback_data=f"challenge:view:{c.id}",
                 )
             ]
-            for c in active_challenges[:25]
+            for c in picker_challenges[:25]
         ]
+        list_cb = "gui:cmd:challenges_all" if show_all else "gui:cmd:challenges"
+        keyboard.append(
+            [InlineKeyboardButton("🎯 All Challenges", callback_data=list_cb)]
+        )
         keyboard.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
         await _render_screen(
             update,
@@ -324,8 +345,8 @@ async def challenge_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
-    challenge_id = _parse_positive_int(context.args[0], strip_hash=True)
-    if challenge_id is None or len(context.args) > 1:
+    challenge_id = _parse_positive_int(args[0], strip_hash=True)
+    if challenge_id is None or len(args) > 1:
         await _render_screen(
             update,
             context,

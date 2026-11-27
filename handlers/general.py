@@ -1557,6 +1557,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await routes(update, context)
             return
 
+        if cmd == "route_all":
+            if not _can_manage_routes(update, context):
+                await query.answer("Routesetter or admin access required.", show_alert=True)
+                return
+            await query.answer()
+            context.args = ["all"]
+            await route_info(update, context)
+            return
+
         if cmd == "challenges_all":
             if not _can_manage_routes(update, context):
                 await query.answer("Routesetter or admin access required.", show_alert=True)
@@ -1564,6 +1573,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await query.answer()
             context.args = ["all"]
             await challenges_cmd(update, context)
+            return
+
+        if cmd == "challenge_all":
+            if not _can_manage_routes(update, context):
+                await query.answer("Routesetter or admin access required.", show_alert=True)
+                return
+            await query.answer()
+            context.args = ["all"]
+            await challenge_info_cmd(update, context)
             return
 
         if not is_admin:
