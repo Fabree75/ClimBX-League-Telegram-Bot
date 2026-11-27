@@ -3,6 +3,7 @@
 *.sqlite3*
 __pycache__/
 .venv/
+.vscode/
 
 # Testing
 test_*.py
