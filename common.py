@@ -58,10 +58,40 @@ if TYPE_CHECKING:
     EDITCHALLENGE_DELETE_CONFIRM,
     CHALLENGE_REVIEW_REJECT_REASON,
     ADDROUTESETTER_INPUT,
-) = range(43)
+    REGISTER_LEVEL,
+    REGISTER_ARKOSE,
+    EDITPROFILE_LEVEL,
+    EDITPROFILE_ARKOSE,
+    EDITPROFILE_PRIVACY,
+    CREATEDUO_NAME,
+    LEAVEDUO_CONFIRM,
+    ADJUSTPOINTS_USER,
+    ADJUSTPOINTS_DELTA,
+    ADJUSTPOINTS_REASON,
+    SUBMIT_HOLIDAY_PROOF,
+    HOLIDAY_REVIEW_REJECT_REASON,
+) = range(55)
 
 DEFAULT_ROUTE_ACTIVE_DAYS = 20
 MAX_ROUTE_ACTIVE_DAYS = 36500
+
+DEFAULT_STREAK_BASE_POINTS = 10
+DEFAULT_DUO_WEEKLY_BONUS_POINTS = 15
+DEFAULT_HOLIDAY_CLIMB_POINTS = 20
+FOUR_DAY_PERIOD_SECONDS = 4 * 86400
+WEEK_PERIOD_SECONDS = 7 * 86400
+
+CLIMBING_LEVEL_PRESETS: tuple[str, ...] = (
+    "Yellow",
+    "Green",
+    "Blue",
+    "Red",
+    "Black",
+    "Purple",
+    "5a-5c",
+    "6a-6c",
+    "7a+",
+)
 
 ROUTE_CATEGORIES: tuple[str, ...] = ("Arkose", "ENSTA gym", "Pan", "Outdoors")
 _CATEGORY_ALIASES: dict[str, str] = {
@@ -93,9 +123,20 @@ _CONVERSATION_DATA_KEYS = (
     "full_name",
     "username",
     "email",
+    "level",
+    "arkose_link",
+    "reg_level_from_confirm",
+    "reg_arkose_from_confirm",
     "editprof_full_name",
     "editprof_username",
     "editprof_email",
+    "editprof_level",
+    "editprof_arkose_link",
+    "editprof_pub_full_name",
+    "editprof_pub_email",
+    "editprof_pub_level",
+    "editprof_pub_arkose",
+    "editprof_pub_history",
     "addroute_category",
     "addroute_name",
     "addroute_points",
@@ -120,6 +161,14 @@ _CONVERSATION_DATA_KEYS = (
     "challenge_review_card_message_id",
     "challenge_review_card_is_caption",
     "challenge_review_card_base_text",
+    "holiday_review_submission_id",
+    "holiday_review_card_chat_id",
+    "holiday_review_card_message_id",
+    "holiday_review_card_is_caption",
+    "holiday_review_card_base_text",
+    "adjustpoints_target_id",
+    "adjustpoints_delta",
+    "leaveduo_id",
     "gui_action",
 )
 
@@ -186,7 +235,13 @@ def _with_menu_button(
 
 def _post_review_nav_markup(store: LeagueStore) -> InlineKeyboardMarkup:
     """Return quick next-pending / pending-list navigation buttons after reviewing a submission."""
-    remaining = len(store.pending_submissions()) + len(store.pending_challenge_submissions())
+    pending_holiday = getattr(store, "pending_holiday_submissions", None)
+    holiday_cnt = len(pending_holiday()) if callable(pending_holiday) else 0
+    remaining = (
+        len(store.pending_submissions())
+        + len(store.pending_challenge_submissions())
+        + holiday_cnt
+    )
     if remaining > 0:
         return InlineKeyboardMarkup(
             [
@@ -684,12 +739,20 @@ def _climber_menu_rows() -> list[list[InlineKeyboardButton]]:
             InlineKeyboardButton("🔎 Challenge Info", callback_data="gui:cmd:challenge"),
         ],
         [
+            InlineKeyboardButton("👥 Duos", callback_data="gui:cmd:duos"),
+            InlineKeyboardButton("🔎 Duo Info", callback_data="gui:cmd:duo"),
+        ],
+        [
             InlineKeyboardButton("🎥 Submit Route", callback_data="gui:cmd:submit"),
             InlineKeyboardButton("🎬 Submit Challenge", callback_data="gui:cmd:submitchallenge"),
         ],
         [
+            InlineKeyboardButton("🏖️ Holiday Climb", callback_data="gui:cmd:submitholiday"),
             InlineKeyboardButton("↩️ Withdraw", callback_data="gui:cmd:withdraw"),
+        ],
+        [
             InlineKeyboardButton("🏆 Leaderboard", callback_data="gui:cmd:leaderboard"),
+            InlineKeyboardButton("👥 Climber Profiles", callback_data="gui:cmd:profiles"),
         ],
         [
             InlineKeyboardButton("👤 My Profile", callback_data="gui:cmd:profile"),
@@ -747,6 +810,10 @@ def _admin_menu_rows() -> list[list[InlineKeyboardButton]]:
             InlineKeyboardButton(
                 "🪪 Profile Requests", callback_data="gui:cmd:profilerequests"
             ),
+        ],
+        [
+            InlineKeyboardButton("➕/➖ Adjust Points", callback_data="gui:cmd:adjustpoints"),
+            InlineKeyboardButton("🏖️ Holiday Mode", callback_data="gui:cmd:holidaymode"),
         ],
         [
             InlineKeyboardButton("🔧 Routesetters", callback_data="gui:cmd:routesetters"),

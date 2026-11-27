@@ -15,6 +15,9 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 from common import (
     ADDROUTESETTER_INPUT,
+    ADJUSTPOINTS_DELTA,
+    ADJUSTPOINTS_REASON,
+    ADJUSTPOINTS_USER,
     GUI_PROMPT_INPUT,
     MAX_TELEGRAM_MESSAGE_LENGTH,
     ROUTE_CATEGORIES,
@@ -32,6 +35,7 @@ from common import (
     _nav_row,
     _parse_positive_int,
     _render_screen,
+    _sanitize_single_line,
     _send_role_menus,
     _store,
     _with_menu_button,
@@ -46,6 +50,12 @@ from handlers.challenges import (
     start_editchallenge_picker,
     view_challenge_submission_cmd,
 )
+from handlers.duos import (
+    create_duo_entry,
+    duo_info_cmd,
+    duos_cmd,
+    leave_duo_entry,
+)
 from handlers.registration import editprofile_start, register_start, regrequests_cmd
 from handlers.routes import (
     _start_interactive_addroute,
@@ -57,7 +67,10 @@ from handlers.submissions import (
     all_submissions_cmd,
     pending,
     perform_withdraw,
+    perform_withdraw_holiday,
     prompt_open_routes_for_submit,
+    send_pending_holiday_review_card,
+    submit_holiday_start,
     view_submission,
 )
 
@@ -135,31 +148,52 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display league explanations, participation guide, scoring, and video proof rules."""
+    """Display league explanations, participation guide, scoring, bonuses, duos, holiday mode, and proof rules."""
     if not update.effective_message:
         return
+    store = _store(context)
+    streak_base = store.get_streak_base_points()
+    duo_bonus = store.get_duo_weekly_bonus_points()
+    holiday_pts = store.get_holiday_climb_points()
+    holiday_active = store.is_holiday_mode()
+    holiday_banner = (
+        "🏖️ <b>HOLIDAY MODE IS CURRENTLY ACTIVE!</b>\n"
+        "Normal route/challenge submissions and 4-day period bonuses are paused. "
+        f"Use /submitholiday to send a photo or video of any holiday climb for <b>+{holiday_pts} pts</b> (once per climber)!\n\n"
+        if holiday_active
+        else ""
+    )
     text = (
-        "🧗 <b>ClimbX League Rules &amp; Guide</b>\n\n"
+        f"{holiday_banner}"
+        "🧗 <b>ClimbX League Rules, Points &amp; Bonuses Guide</b>\n\n"
         "<b>How to Participate:</b>\n"
-        "1. Register once with /register using your <code>@polytechnique.edu</code> email (username is optional).\n"
-        "2. Check active routes with /routes (or filter by location: Arkose, ENSTA gym, Pan, Outdoors) and bonus challenges with /challenges.\n"
-        "3. Inspect full details &amp; pictures with <code>/route &lt;route_id&gt;</code> or <code>/challenge &lt;challenge_id&gt;</code>.\n"
-        "4. Submit proof with <code>/submit &lt;route_id&gt;</code> (video) or <code>/submitchallenge &lt;challenge_id&gt;</code> (video, photo, or without visual proof when not needed).\n"
-        "5. Once an admin approves your submission, points are added to /leaderboard!\n\n"
+        "1. Register once with /register using your <code>@polytechnique.edu</code> email (username, level &amp; Arkose link are optional).\n"
+        "2. Browse routes (/routes), bonus challenges (/challenges), and 2-climber teams (/duos).\n"
+        "3. Inspect full details &amp; pictures with <code>/route &lt;id&gt;</code>, <code>/challenge &lt;id&gt;</code>, or <code>/duo &lt;id&gt;</code>.\n"
+        "4. Submit proof with <code>/submit &lt;route_id&gt;</code> (video) or <code>/submitchallenge &lt;challenge_id&gt;</code> (video, photo, or without visual proof).\n"
+        "5. Approved climbs &amp; bonuses update /leaderboard!\n\n"
         "<b>Scoring, Partial (Zone) Points &amp; Challenges:</b>\n"
-        "• <b>Top</b>: Awards the full route points.\n"
-        "• <b>Zone</b>: Routes worth 2+ points may have an established Zone hold awarding partial points. "
-        "If you reach the Zone and later top the route, your score upgrades to the full Top points.\n"
-        "• <b>Challenges</b>: Special tasks published by routesetters/admins awarding bonus points once approved.\n\n"
+        "• <b>Top</b>: Awards full route points.\n"
+        "• <b>Zone</b>: Routes worth 2+ pts may have a Zone hold awarding partial points (upgraded to full points if you later top the route).\n"
+        "• <b>Challenges</b>: Special tasks awarding bonus points once approved.\n\n"
+        "<b>4-Day Periods &amp; Consistency Streak Counter:</b>\n"
+        "• Every <b>4 days</b> from league start is a new period. Submitting at least one approved route climb in a period increases your counter by <code>1</code>.\n"
+        f"• Counter increase <code>k</code> awards <code>k × {streak_base}</code> bonus pts (<code>+{streak_base}</code>, <code>+{2 * streak_base}</code>, <code>+{3 * streak_base}</code>, …). Rest periods do not reset your counter!\n\n"
+        "<b>4-Day Multi-Route Volume Bonus (Awarded at Period End):</b>\n"
+        "• <b>1 climb</b>: No bonus | <b>2 climbs</b>: <b>2%</b> of sum | <b>3 climbs</b>: <b>4%</b> of sum | <b>4+ climbs</b>: <b>5%</b> of your <b>4 most valuable</b> climbs in that period.\n\n"
+        "<b>Duos (Teams of 2) &amp; Weekly Bonus:</b>\n"
+        "• Create a duo (/createduo), browse (/duos, <code>/duo &lt;id&gt;</code>), request to join an open 1/2 duo (/joinduo; full 2/2 duos block requests), or leave (/leaveduo; leaving as sole member deletes the duo).\n"
+        f"• <b>Weekly Duo Bonus</b>: Both members earn <b>+{duo_bonus} pts each</b> whenever both register at least 1 approved climb in the same week (resets weekly).\n\n"
+        "<b>Holiday Mode:</b>\n"
+        f"• When active, normal submissions, challenges, 4-day periods &amp; bonuses pause. Send a holiday climb video or photo via /submitholiday for <b>+{holiday_pts} pts</b> (once per climber).\n\n"
         "<b>Video Proof Requirements (Routes):</b>\n"
-        "• <b>Start</b>: Establish a controlled start with both hands on the starting holds.\n"
-        "• <b>Ascent</b>: Complete the route using only allowed holds (no off-route dabs).\n"
-        "• <b>Finish</b>: Match both hands on the top hold with control for 2 seconds (or control the Zone hold for partial points).\n"
-        "• <b>Format</b>: Routes require a video (photos are not accepted for routes). Challenges accept videos, photos, or submitting without visual proof (admin approval is still required).\n\n"
-        "<b>Profile &amp; Modifications:</b>\n"
-        "• Use /editprofile to update your profile. Username changes apply immediately, whereas modifying your "
-        "full name or email address requires admin approval.\n\n"
-        "💡 <i>Use /commands to see the list of all slash commands available for your role.</i>"
+        "• <b>Start</b>: Controlled start with both hands on start holds.\n"
+        "• <b>Ascent</b>: Use only allowed holds (no off-route dabs).\n"
+        "• <b>Finish</b>: Match both hands on top hold for 2s (or control Zone hold).\n"
+        "• <b>Format</b>: Routes require video (photos are not accepted). Challenges accept videos, photos, or no visual proof.\n\n"
+        "<b>Profiles &amp; Privacy:</b>\n"
+        "• Use /editprofile to update username, climbing level, Arkose link &amp; <b>Privacy Settings</b> (name/email changes require admin approval). Visit others via /profiles or <code>/profile &lt;user&gt;</code>.\n\n"
+        "💡 <i>Use /commands to see all slash commands for your role.</i>"
     )
     await _render_screen(
         update,
@@ -182,19 +216,22 @@ def _get_allowed_commands_pages(
                 "🧗 Climber",
                 "<b>🧗 Climber Commands:</b>\n"
                 "• /menu - Open the interactive GUI menus\n"
-                "• /profile - View your personal stats, routes, and challenges\n"
-                "• /editprofile - Edit your username or request a full name/email change\n"
+                "• <code>/profile [user]</code> &amp; /profiles - View your profile or visit other climbers' public profiles\n"
+                "• /editprofile - Edit your username, level, Arkose link, privacy settings, or request name/email change\n"
                 "• <code>/routes [category]</code> - List active routes and your status (✅/🔶/⏳)\n"
                 "• <code>/route [route_id]</code> - View full route info &amp; pictures\n"
                 "• /challenges - List active challenges and your status (✅/⏳)\n"
                 "• <code>/challenge [challenge_id]</code> - View full challenge info &amp; pictures\n"
+                "• /duos &amp; <code>/duo [duo_id]</code> - Browse duos &amp; view duo details\n"
+                "• <code>/createduo [name]</code>, <code>/joinduo &lt;duo_id&gt;</code>, /leaveduo - Create, request to join, or leave a duo\n"
                 "• <code>/submit [route_id]</code> - Submit video proof for a route\n"
                 "• <code>/submitchallenge [challenge_id]</code> - Submit a challenge (video, photo, or without proof)\n"
+                "• /submitholiday &amp; /withdrawholiday - Submit or withdraw holiday climb proof during Holiday Mode\n"
                 "• <code>/withdraw &lt;route_id&gt;</code> - Cancel a pending route submission\n"
                 "• <code>/withdrawchallenge &lt;challenge_id&gt;</code> - Cancel a pending challenge submission\n"
                 "• /leaderboard - View competition rankings\n"
                 "• /role - View your current role &amp; permissions\n"
-                "• /rules - View competition rules &amp; proof requirements\n"
+                "• /rules &amp; /points - View competition rules, points &amp; bonus dynamics\n"
                 "• /commands - View this command reference\n"
                 "• /cancel - Cancel an ongoing action",
             )
@@ -240,13 +277,16 @@ def _get_allowed_commands_pages(
                 "admin",
                 "🛡️ Admin",
                 "<b>🛡️ Admin Commands:</b>\n"
-                "• /pending - Interactive review GUI for pending route &amp; challenge submissions\n"
+                "• /pending - Interactive review GUI for pending route, challenge &amp; holiday submissions\n"
                 "• <code>/submissions [all|pending|approved|zone|rejected]</code> - List route submissions\n"
                 "• <code>/submission &lt;id&gt;</code> - View route submission &amp; inline review buttons\n"
                 "• <code>/approve &lt;id&gt;</code> / <code>/zone &lt;id&gt;</code> / <code>/reject &lt;id&gt; [reason]</code> / <code>/reopen &lt;id&gt;</code>\n"
                 "• <code>/challengesubmissions [all|pending|approved|rejected]</code> - List challenge submissions\n"
                 "• <code>/challengesubmission &lt;id&gt;</code> - View challenge submission &amp; inline review buttons\n"
                 "• <code>/approvechallenge &lt;id&gt;</code> / <code>/rejectchallenge &lt;id&gt; [reason]</code> / <code>/reopenchallenge &lt;id&gt;</code>\n"
+                "• <code>/approveholiday &lt;id&gt;</code> / <code>/rejectholiday &lt;id&gt; [reason]</code> - Review holiday climb submissions\n"
+                "• <code>/adjustpoints [user_id] [+delta|-delta] [reason]</code> - Add or subtract points for a participant\n"
+                "• <code>/holidaymode [on|off|points &lt;pts&gt;]</code> - Activate or deactivate Holiday Mode\n"
                 "• /routesetters, <code>/addroutesetter &lt;id&gt;</code>, <code>/removeroutesetter &lt;id&gt;</code> - Manage routesetter roles\n"
                 "• <code>/logs [all|climber|routesetter|admin|user_id]</code> - View audit logs of past actions\n"
                 "• /profilerequests, <code>/approvereq &lt;id&gt;</code>, <code>/rejectreq &lt;id&gt; [reason]</code>\n"
@@ -411,11 +451,239 @@ async def cancel_idle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
 
+def _format_Visited_profile_text(
+    info: dict[str, Any], *, viewer_is_admin: bool = False, is_target_admin: bool = False, is_target_setter: bool = False
+) -> str:
+    pub_name = bool(info.get("pub_full_name", True))
+    pub_email = bool(info.get("pub_email", False))
+    pub_level = bool(info.get("pub_level", True))
+    pub_arkose = bool(info.get("pub_arkose", True))
+    pub_history = bool(info.get("pub_history", True))
+
+    def _priv_tag(is_pub: bool) -> str:
+        return "" if is_pub else " [🔒 Private]"
+
+    header_name = (
+        info["full_name"]
+        if (viewer_is_admin or pub_name)
+        else (f"@{info['username']}" if info["username"] else f"Climber #{info['telegram_id']}")
+    )
+    lines = [f"🧗 Climber Profile: {header_name}"]
+
+    if viewer_is_admin or pub_name:
+        lines.append(f"Full Name: {info['full_name']}{_priv_tag(pub_name) if viewer_is_admin else ''}")
+    else:
+        lines.append("Full Name: 🔒 Private")
+
+    username_line = (
+        f"Username: @{info['username']}"
+        if info["username"]
+        else "Username: Not set"
+    )
+    lines.append(username_line)
+
+    if is_target_admin:
+        lines.append("Role: 🛡️ Admin")
+    elif is_target_setter:
+        lines.append("Role: 🔧 Routesetter")
+
+    if viewer_is_admin or pub_email:
+        lines.append(f"Email: {info['email']}{_priv_tag(pub_email) if viewer_is_admin else ''}")
+    else:
+        lines.append("Email: 🔒 Private")
+
+    if viewer_is_admin or pub_level:
+        lvl_str = info.get("level") or "Not set"
+        lines.append(f"Climbing Level: {lvl_str}{_priv_tag(pub_level) if viewer_is_admin else ''}")
+    else:
+        lines.append("Climbing Level: 🔒 Private")
+
+    if viewer_is_admin or pub_arkose:
+        ark_str = info.get("arkose_link") or "Not set"
+        lines.append(f"Arkose Profile: {ark_str}{_priv_tag(pub_arkose) if viewer_is_admin else ''}")
+    else:
+        lines.append("Arkose Profile: 🔒 Private")
+
+    top_word = "top" if info["tops"] == 1 else "tops"
+    zone_suffix = f", {info['zones']} zone" if info.get("zones", 0) > 0 else ""
+    chal_count = int(info.get("challenges", 0))
+    chal_word = "challenge" if chal_count == 1 else "challenges"
+    chal_suffix = f", {chal_count} {chal_word}" if chal_count > 0 else ""
+
+    lines.extend(
+        [
+            f"Rank: #{info['rank']} of {info['total_students']}",
+            f"Score: {info['points']} pts ({info['tops']} {top_word}{zone_suffix}{chal_suffix})",
+        ]
+    )
+
+    if viewer_is_admin or pub_history:
+        hist_tag = _priv_tag(pub_history) if viewer_is_admin else ""
+        bonuses = info.get("bonuses", {})
+        duo = info.get("duo")
+        if duo is not None:
+            lines.append(f"Duo: #{duo.id} {duo.name} ({duo.member_count}/2){hist_tag}")
+        streak_cnt = int(bonuses.get("streak_counter", 0))
+        streak_pts = int(bonuses.get("streak_bonus_points", 0))
+        p_word = "period" if streak_cnt == 1 else "periods"
+        lines.append(
+            f"🔥 4-Day Consistency Streak: {streak_cnt} {p_word} (+{streak_pts} pts){hist_tag}"
+        )
+        vol_pts = int(bonuses.get("volume_bonus_points", 0))
+        if vol_pts > 0:
+            lines.append(f"📈 4-Day Multi-Route Volume Bonus: +{vol_pts} pts")
+        duo_pts = int(bonuses.get("duo_bonus_points", 0))
+        if duo_pts > 0:
+            lines.append(f"👥 Weekly Duo Bonus: +{duo_pts} pts")
+        hol_pts = int(bonuses.get("holiday_points", 0))
+        if hol_pts > 0:
+            lines.append(f"🏖️ Holiday Climb Bonus: +{hol_pts} pts")
+        adj_pts = int(bonuses.get("adjustment_points", 0))
+        if adj_pts != 0:
+            sign = "+" if adj_pts > 0 else ""
+            lines.append(f"⚖️ Admin Point Adjustments: {sign}{adj_pts} pts")
+
+        if info["approved_routes"]:
+            lines.append(f"\n✅ Completed Routes:{hist_tag}")
+            for r in info["approved_routes"]:
+                lines.append(f"• #{r['id']} {r['name']} ({r['points']} pts)")
+        if info.get("zone_routes"):
+            lines.append("\n🔶 Zone Routes (Partial Points):")
+            for r in info["zone_routes"]:
+                lines.append(f"• #{r['id']} {r['name']} ({r['points']} pts)")
+        if info.get("approved_challenges"):
+            lines.append("\n🎯 Completed Challenges:")
+            for c in info["approved_challenges"]:
+                lines.append(f"• #{c['id']} {c['name']} ({c['points']} pts)")
+    else:
+        lines.append("Climbing History & Duo: 🔒 Private")
+
+    return "\n".join(lines)
+
+
+async def _send_visited_profile(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target_id: int,
+) -> None:
+    store = _store(context)
+    info = store.get_student_profile(target_id)
+    if not info:
+        await _render_screen(
+            update,
+            context,
+            f"Climber #{target_id} not found.",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+    viewer_is_admin = _is_admin(update)
+    is_target_admin = target_id in _admin_ids()
+    is_target_setter = store.is_routesetter(target_id)
+    text = _format_Visited_profile_text(
+        info,
+        viewer_is_admin=viewer_is_admin,
+        is_target_admin=is_target_admin,
+        is_target_setter=is_target_setter,
+    )
+    markup = _with_menu_button(
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("👥 All Climber Profiles", callback_data="gui:cmd:profiles")]]
+        )
+    )
+    await _render_screen(update, context, text, reply_markup=markup)
+
+
+async def profiles_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Display a directory of registered climbers to visit their profiles (/profiles)."""
+    if not update.effective_message:
+        return
+    store = _store(context)
+    if context.args:
+        query_str = " ".join(context.args)
+        found = store.find_student(query_str)
+        if found is None:
+            await _render_screen(
+                update,
+                context,
+                f"No registered climber found matching '{query_str}'.",
+                reply_markup=_menu_button_markup(),
+            )
+            return
+        await _send_visited_profile(update, context, int(found["telegram_id"]))
+        return
+
+    ranked = _compute_competition_ranks(store.leaderboard_detailed())
+    if not ranked:
+        await _render_screen(
+            update,
+            context,
+            "No registered climbers yet.",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+
+    kb: list[list[InlineKeyboardButton]] = []
+    for rank, row in ranked[:25]:
+        tid = int(row["telegram_id"])
+        display_name = str(row["username"])
+        pts = int(row["points"])
+        kb.append(
+            [
+                InlineKeyboardButton(
+                    f"👤 #{rank} {display_name} ({pts} pts)"[:56],
+                    callback_data=f"profile:view:{tid}",
+                )
+            ]
+        )
+    kb.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
+    await _render_screen(
+        update,
+        context,
+        "👥 Select a climber below to visit their profile (or use /profile <username_or_id>):",
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+
+
+async def profile_view_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle profile:view:<telegram_id> button clicks."""
+    query = update.callback_query
+    if not query:
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "profile" or parts[1] != "view":
+        await query.answer("Invalid profile selection.", show_alert=True)
+        return
+    target_id = _parse_positive_int(parts[2])
+    if target_id is None:
+        await query.answer("Invalid climber ID.", show_alert=True)
+        return
+    await query.answer()
+    await _send_visited_profile(update, context, target_id)
+
+
 async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the caller's climber profile, rank, completed routes, zones, challenges, and pending items."""
+    """Show the caller's climber profile (or another climber's profile when /profile <target> is passed)."""
     if not update.effective_user or not update.effective_message:
         return
     store = _store(context)
+    if context.args:
+        query_str = " ".join(context.args)
+        found = store.find_student(query_str)
+        if found is None:
+            await _render_screen(
+                update,
+                context,
+                f"No registered climber found matching '{query_str}'.",
+                reply_markup=_menu_button_markup(),
+            )
+            return
+        target_id = int(found["telegram_id"])
+        if target_id != update.effective_user.id:
+            await _send_visited_profile(update, context, target_id)
+            return
+
     is_admin = _is_admin(update)
     is_setter = _is_routesetter(update, context)
     info = store.get_student_profile(update.effective_user.id)
@@ -468,13 +736,45 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("Role: 🛡️ Admin")
     elif is_setter:
         lines.append("Role: 🔧 Routesetter")
+    lines.append(f"Email: {info['email']}")
+    if info.get("level"):
+        lines.append(f"Climbing Level: {info['level']}")
+    if info.get("arkose_link"):
+        lines.append(f"Arkose Profile: {info['arkose_link']}")
+    duo = info.get("duo")
+    if duo is not None:
+        lines.append(
+            f"Duo: #{duo.id} {duo.name} ({', '.join(duo.member_names)})"
+        )
     lines.extend(
         [
-            f"Email: {info['email']}",
             f"Rank: #{info['rank']} of {info['total_students']}",
             f"Score: {info['points']} pts ({info['tops']} {top_word}{zone_suffix}{chal_suffix})",
         ]
     )
+
+    bonuses = info.get("bonuses", {})
+    streak_cnt = int(bonuses.get("streak_counter", 0))
+    streak_pts = int(bonuses.get("streak_bonus_points", 0))
+    p_word = "period" if streak_cnt == 1 else "periods"
+    lines.append(
+        f"🔥 4-Day Consistency Streak: {streak_cnt} {p_word} (+{streak_pts} pts)"
+    )
+    vol_pts = int(bonuses.get("volume_bonus_points", 0))
+    pending_vol = int(bonuses.get("active_period_pending_volume_bonus", 0))
+    if vol_pts > 0 or pending_vol > 0:
+        pend_note = f" (+{pending_vol} pts pending end of current 4-day period)" if pending_vol > 0 else ""
+        lines.append(f"📈 4-Day Multi-Route Volume Bonus: +{vol_pts} pts{pend_note}")
+    duo_pts = int(bonuses.get("duo_bonus_points", 0))
+    if duo_pts > 0 or duo is not None:
+        lines.append(f"👥 Weekly Duo Bonus: +{duo_pts} pts ({bonuses.get('duo_weeks_completed', 0)} weeks)")
+    hol_pts = int(bonuses.get("holiday_points", 0))
+    if hol_pts > 0:
+        lines.append(f"🏖️ Holiday Climb Bonus: +{hol_pts} pts")
+    adj_pts = int(bonuses.get("adjustment_points", 0))
+    if adj_pts != 0:
+        sign = "+" if adj_pts > 0 else ""
+        lines.append(f"⚖️ Admin Point Adjustments: {sign}{adj_pts} pts")
 
     if info["approved_routes"]:
         lines.append("\n✅ Completed Routes:")
@@ -502,6 +802,9 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append("\n⏳ Pending Challenge Reviews:")
         for c in info["pending_challenges"]:
             lines.append(f"• #{c['challenge_id']} {c['name']} ({c['points']} pts)")
+
+    if info.get("pending_holiday"):
+        lines.append("\n⏳ Pending Holiday Climb Review: Submitted")
 
     lines.append("\nTip: Use /editprofile or tap Edit Profile below to modify your profile.")
     profile_markup = _with_menu_button(
@@ -1229,6 +1532,514 @@ async def logs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 # ---------------------------------------------------------------------------
+# Admin Point Adjustments (/adjustpoints) & Holiday Mode (/holidaymode)
+# ---------------------------------------------------------------------------
+
+
+def _parse_signed_int(raw: str) -> Optional[int]:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned[0] in {"+", "-"}:
+        sign = -1 if cleaned[0] == "-" else 1
+        digits = cleaned[1:].strip()
+    else:
+        sign = 1
+        digits = cleaned
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    val = sign * int(digits)
+    if val == 0:
+        return None
+    return val
+
+
+async def _apply_point_adjustment(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target_id: int,
+    delta: int,
+    reason: Optional[str],
+) -> None:
+    store = _store(context)
+    admin_id = update.effective_user.id if update.effective_user else None
+    student = store.get_student(target_id)
+    if student is None:
+        await _render_screen(
+            update,
+            context,
+            f"Climber {target_id} is not registered.",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+    adj_id = store.add_point_adjustment(
+        target_id, delta, reason=reason, admin_id=admin_id
+    )
+    prof = store.get_student_profile(target_id)
+    new_total = int(prof["points"]) if prof else delta
+    sign_str = f"+{delta}" if delta > 0 else str(delta)
+    reason_suffix = f" (Reason: {reason})" if reason else ""
+    _log_action(
+        update,
+        context,
+        "adjust_points",
+        target_type="user",
+        target_id=target_id,
+        details=f"Adjustment #{adj_id}: {sign_str} pts to {student['full_name']} (ID {target_id}){reason_suffix}",
+    )
+    await _render_screen(
+        update,
+        context,
+        f"✅ Point adjustment applied (#{adj_id}):\n"
+        f"• Climber: {student['full_name']} (ID {target_id})\n"
+        f"• Change: {sign_str} points{reason_suffix}\n"
+        f"• New Total Score: {new_total} pts",
+        reply_markup=_menu_button_markup(),
+        track=False,
+    )
+    notif_reason = f"\nReason: {reason}" if reason else ""
+    try:
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=(
+                f"⚖️ An admin adjusted your league points by {sign_str} pts.{notif_reason}\n"
+                f"Your new total score is {new_total} pts."
+            ),
+            reply_markup=_menu_button_markup(),
+        )
+    except Exception:
+        LOGGER.debug("Could not notify student %s about point adjustment", target_id)
+
+
+async def _prompt_adjustpoints_user(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    store = _store(context)
+    students = store.get_all_students()
+    if not students:
+        _clear_conversation_data(context)
+        await _render_screen(
+            update,
+            context,
+            "No registered climbers found.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    kb: list[list[InlineKeyboardButton]] = []
+    for st in students[:20]:
+        tid = int(st["telegram_id"])
+        u_part = f" (@{st['username']})" if st["username"] else ""
+        kb.append(
+            [
+                InlineKeyboardButton(
+                    f"👤 {st['full_name']}{u_part} ({tid})"[:56],
+                    callback_data=f"adjpts:pick:{tid}",
+                )
+            ]
+        )
+    kb.append(_nav_row(cancel_cb="adjpts:cancel"))
+    await _render_screen(
+        update,
+        context,
+        "➕/➖ Select a climber below to add or subtract points (or send their Telegram ID / @username, or /cancel):",
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+    return ADJUSTPOINTS_USER
+
+
+async def _prompt_adjustpoints_delta(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    target_id = context.user_data.get("adjustpoints_target_id")
+    st = _store(context).get_student(int(target_id)) if target_id else None
+    name_label = f"{st['full_name']} (ID {target_id})" if st else f"ID {target_id}"
+    await _render_screen(
+        update,
+        context,
+        f"⚖️ Climber: {name_label}\n"
+        "Send the number of points to add or subtract (e.g. +15, 20, or -10), or /cancel:",
+        reply_markup=_nav_markup(back_cb="adjpts:back", cancel_cb="adjpts:cancel"),
+    )
+    return ADJUSTPOINTS_DELTA
+
+
+async def _prompt_adjustpoints_reason(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    delta = int(context.user_data.get("adjustpoints_delta", 0))
+    sign_str = f"+{delta}" if delta > 0 else str(delta)
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Skip Reason ➡️", callback_data="adjpts:skip_reason")],
+            _nav_row(back_cb="adjpts:back", cancel_cb="adjpts:cancel"),
+        ]
+    )
+    await _render_screen(
+        update,
+        context,
+        f"⚖️ Point change: {sign_str} pts\n"
+        "Send an optional reason for this point adjustment (or tap Skip Reason ➡️ / send /skip), or /cancel:",
+        reply_markup=kb,
+    )
+    return ADJUSTPOINTS_REASON
+
+
+async def adjustpoints_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle /adjustpoints [target] [delta] [reason] or start interactive point adjustment wizard."""
+    if not update.effective_user:
+        return ConversationHandler.END
+    if not _is_admin(update):
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    args = list(context.args or [])
+    if not args:
+        return await _prompt_adjustpoints_user(update, context)
+    if len(args) < 2:
+        await _render_screen(
+            update,
+            context,
+            "Usage: /adjustpoints <telegram_id|@username> <+delta|-delta> [reason]",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+
+    store = _store(context)
+    found = store.find_student(args[0])
+    if found is None:
+        await _render_screen(
+            update,
+            context,
+            f"No registered climber found matching '{args[0]}'.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    delta = _parse_signed_int(args[1])
+    if delta is None:
+        await _render_screen(
+            update,
+            context,
+            "Please provide a valid non-zero integer delta (e.g. +15 or -10).\n"
+            "Usage: /adjustpoints <telegram_id|@username> <+delta|-delta> [reason]",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    reason = _sanitize_single_line(" ".join(args[2:])) if len(args) > 2 else None
+    await _apply_point_adjustment(
+        update, context, int(found["telegram_id"]), delta, reason
+    )
+    return ConversationHandler.END
+
+
+async def adjustpoints_user_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle picking a user or cancelling in ADJUSTPOINTS_USER."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "adjpts:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    parts = data.split(":")
+    target_id = _parse_positive_int(parts[2]) if len(parts) == 3 and parts[1] == "pick" else None
+    if target_id is None or not _store(context).is_registered(target_id):
+        await query.answer("Invalid climber selection.", show_alert=True)
+        return ADJUSTPOINTS_USER
+    context.user_data["adjustpoints_target_id"] = target_id
+    await query.answer()
+    return await _prompt_adjustpoints_delta(update, context)
+
+
+async def adjustpoints_user_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle typed Telegram ID or @username in ADJUSTPOINTS_USER."""
+    if not update.effective_message:
+        return ConversationHandler.END
+    found = _store(context).find_student(update.effective_message.text or "")
+    if found is None:
+        await _render_screen(
+            update,
+            context,
+            "No registered climber found. Please select a climber button or enter a valid Telegram ID / @username, or /cancel:",
+            reply_markup=_nav_markup(cancel_cb="adjpts:cancel"),
+        )
+        return ADJUSTPOINTS_USER
+    context.user_data["adjustpoints_target_id"] = int(found["telegram_id"])
+    return await _prompt_adjustpoints_delta(update, context)
+
+
+async def adjustpoints_delta_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Back or Cancel in ADJUSTPOINTS_DELTA."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "adjpts:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "adjpts:back":
+        await query.answer()
+        return await _prompt_adjustpoints_user(update, context)
+    await query.answer("Invalid action.", show_alert=True)
+    return ADJUSTPOINTS_DELTA
+
+
+async def adjustpoints_delta_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle signed integer delta input in ADJUSTPOINTS_DELTA."""
+    if not update.effective_message:
+        return ConversationHandler.END
+    delta = _parse_signed_int(update.effective_message.text or "")
+    if delta is None:
+        await _render_screen(
+            update,
+            context,
+            "Please enter a non-zero integer to add or subtract (e.g. +15, 20, or -10), or /cancel:",
+            reply_markup=_nav_markup(back_cb="adjpts:back", cancel_cb="adjpts:cancel"),
+        )
+        return ADJUSTPOINTS_DELTA
+    context.user_data["adjustpoints_delta"] = delta
+    return await _prompt_adjustpoints_reason(update, context)
+
+
+async def adjustpoints_reason_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle Skip Reason, Back, or Cancel in ADJUSTPOINTS_REASON."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "adjpts:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "adjpts:back":
+        await query.answer()
+        return await _prompt_adjustpoints_delta(update, context)
+    if data == "adjpts:skip_reason":
+        target_id = context.user_data.get("adjustpoints_target_id")
+        delta = context.user_data.get("adjustpoints_delta")
+        _clear_conversation_data(context)
+        await query.answer("Applying adjustment...")
+        if isinstance(target_id, int) and isinstance(delta, int):
+            await _apply_point_adjustment(update, context, target_id, delta, None)
+        return ConversationHandler.END
+    await query.answer("Invalid action.", show_alert=True)
+    return ADJUSTPOINTS_REASON
+
+
+async def adjustpoints_reason_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle typed reason or /skip in ADJUSTPOINTS_REASON."""
+    if not update.effective_message:
+        return ConversationHandler.END
+    raw = _sanitize_single_line(update.effective_message.text or "")
+    reason = None if raw.lower() in {"/skip", "skip", "none"} or not raw else raw
+    target_id = context.user_data.get("adjustpoints_target_id")
+    delta = context.user_data.get("adjustpoints_delta")
+    _clear_conversation_data(context)
+    if isinstance(target_id, int) and isinstance(delta, int):
+        await _apply_point_adjustment(update, context, target_id, delta, reason)
+    return ConversationHandler.END
+
+
+def _format_holiday_mode_panel(
+    store: Any,
+) -> tuple[str, InlineKeyboardMarkup]:
+    active = store.is_holiday_mode()
+    pts = store.get_holiday_climb_points()
+    pend_cnt = len(store.pending_holiday_submissions())
+    all_hol = store.all_holiday_submissions("approved")
+    status_line = (
+        "🟢 ACTIVE (Normal route/challenge submissions & 4-day period bonuses paused)"
+        if active
+        else "⚪ INACTIVE (Normal league running)"
+    )
+    text = (
+        "🏖️ Holiday Mode Management\n\n"
+        f"• Status: {status_line}\n"
+        f"• Holiday Climb Points: {pts} pts (awarded at most once per climber)\n"
+        f"• Approved Holiday Climbs: {len(all_hol)}\n"
+        f"• Pending Holiday Reviews: {pend_cnt}\n\n"
+        "When Holiday Mode is active, normal route/challenge submissions and 4-day period progression are paused, "
+        "and climbers can submit a video or photo via /submitholiday to earn holiday climbing points."
+    )
+    toggle_btn = (
+        InlineKeyboardButton(
+            "▶️ Deactivate Holiday Mode (Resume League)",
+            callback_data="holiday:toggle:off",
+        )
+        if active
+        else InlineKeyboardButton(
+            "🏖️ Activate Holiday Mode",
+            callback_data="holiday:toggle:on",
+        )
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [toggle_btn],
+            [InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")],
+        ]
+    )
+    return text, kb
+
+
+async def holidaymode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Manage Holiday Mode via /holidaymode [on|off|toggle|points <pts>] for admins."""
+    if not update.effective_message:
+        return
+    if not _is_admin(update):
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
+        )
+        return
+    store = _store(context)
+    args = list(context.args or [])
+    if not args:
+        text, kb = _format_holiday_mode_panel(store)
+        await _render_screen(update, context, text, reply_markup=kb)
+        return
+
+    subcmd = args[0].strip().lower()
+    if subcmd in {"on", "activate", "enable", "true", "1"} and len(args) == 1:
+        store.set_holiday_mode(True)
+        _log_action(
+            update,
+            context,
+            "set_holiday_mode",
+            details="Activated Holiday Mode",
+        )
+        text, kb = _format_holiday_mode_panel(store)
+        await _render_screen(
+            update,
+            context,
+            f"🏖️ Holiday Mode activated!\n\n{text}",
+            reply_markup=kb,
+        )
+        return
+    if subcmd in {"off", "deactivate", "disable", "false", "0"} and len(args) == 1:
+        store.set_holiday_mode(False)
+        _log_action(
+            update,
+            context,
+            "set_holiday_mode",
+            details="Deactivated Holiday Mode",
+        )
+        text, kb = _format_holiday_mode_panel(store)
+        await _render_screen(
+            update,
+            context,
+            f"▶️ Holiday Mode deactivated — normal league resumed!\n\n{text}",
+            reply_markup=kb,
+        )
+        return
+    if subcmd == "toggle" and len(args) == 1:
+        new_state = not store.is_holiday_mode()
+        store.set_holiday_mode(new_state)
+        _log_action(
+            update,
+            context,
+            "set_holiday_mode",
+            details=f"{'Activated' if new_state else 'Deactivated'} Holiday Mode",
+        )
+        text, kb = _format_holiday_mode_panel(store)
+        await _render_screen(update, context, text, reply_markup=kb)
+        return
+    if subcmd == "points" and len(args) == 2:
+        pts = _parse_positive_int(args[1])
+        if pts is None:
+            await _render_screen(
+                update,
+                context,
+                "Usage: /holidaymode [on|off|toggle|points <positive_int>]",
+                reply_markup=_menu_button_markup(),
+            )
+            return
+        store.set_holiday_climb_points(pts)
+        _log_action(
+            update,
+            context,
+            "set_holiday_points",
+            details=f"Set holiday climb points to {pts} pts",
+        )
+        text, kb = _format_holiday_mode_panel(store)
+        await _render_screen(
+            update,
+            context,
+            f"✅ Holiday climb points updated to {pts} pts.\n\n{text}",
+            reply_markup=kb,
+        )
+        return
+
+    await _render_screen(
+        update,
+        context,
+        "Usage: /holidaymode [on|off|toggle|points <positive_int>]",
+        reply_markup=_menu_button_markup(),
+    )
+
+
+async def holiday_mode_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle holiday:toggle:(on|off) inline button clicks."""
+    query = update.callback_query
+    if not query:
+        return
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "holiday" or parts[1] != "toggle" or parts[2] not in {"on", "off"}:
+        await query.answer("Invalid holiday mode action.", show_alert=True)
+        return
+    store = _store(context)
+    activate = parts[2] == "on"
+    store.set_holiday_mode(activate)
+    _log_action(
+        update,
+        context,
+        "set_holiday_mode",
+        details=f"{'Activated' if activate else 'Deactivated'} Holiday Mode",
+    )
+    await query.answer(
+        "Holiday Mode activated!" if activate else "Holiday Mode deactivated!"
+    )
+    text, kb = _format_holiday_mode_panel(store)
+    await _render_screen(update, context, text, reply_markup=kb)
+
+
+# ---------------------------------------------------------------------------
 # GUI Entry & Callback Routers
 # ---------------------------------------------------------------------------
 
@@ -1264,6 +2075,19 @@ async def gui_conversation_entry_callback(
             update, context, update.effective_user.id
         )
 
+    if data == "gui:cmd:submitholiday":
+        await query.answer()
+        return await submit_holiday_start(update, context)
+
+    if data == "gui:cmd:createduo":
+        await query.answer()
+        context.args = []
+        return await create_duo_entry(update, context)
+
+    if data == "gui:cmd:leaveduo":
+        await query.answer()
+        return await leave_duo_entry(update, context)
+
     if data == "gui:cmd:addroute":
         if not _can_manage_routes(update, context):
             await query.answer("Routesetter or admin access required.", show_alert=True)
@@ -1298,6 +2122,14 @@ async def gui_conversation_entry_callback(
             return ConversationHandler.END
         await query.answer()
         return await _start_addroutesetter_flow(update, context)
+
+    if data == "gui:cmd:adjustpoints":
+        if not _is_admin(update):
+            await query.answer("Admin access required.", show_alert=True)
+            return ConversationHandler.END
+        await query.answer()
+        _clear_conversation_data(context)
+        return await _prompt_adjustpoints_user(update, context)
 
     if data == "gui:cmd:broadcast":
         if not _is_admin(update):
@@ -1449,6 +2281,24 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
+    if sub_action == "withdraw_holiday":
+        ok, msg = await perform_withdraw_holiday(context.bot, store, user_id)
+        if not ok:
+            await query.answer("No pending holiday submission.", show_alert=True)
+            return
+        _log_action(
+            update,
+            context,
+            "withdraw_holiday",
+            target_type="holiday_submission",
+            details=msg,
+        )
+        await query.answer("Holiday submission withdrawn.")
+        await _render_screen(
+            update, context, msg, reply_markup=_menu_button_markup(), track=False
+        )
+        return
+
     if sub_action == "viewsub":
         if not is_admin:
             await query.answer("Admin access required.", show_alert=True)
@@ -1477,6 +2327,21 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await view_challenge_submission_cmd(update, context)
         return
 
+    if sub_action == "viewhsub":
+        if not is_admin:
+            await query.answer("Admin access required.", show_alert=True)
+            return
+        sub_id = _parse_positive_int(parts[2])
+        sub = store.get_holiday_submission(sub_id) if sub_id else None
+        if sub is None or not update.effective_chat:
+            await query.answer("Holiday submission not found.", show_alert=True)
+            return
+        await query.answer()
+        await send_pending_holiday_review_card(
+            context.bot, store, update.effective_chat.id, query.message, sub
+        )
+        return
+
     if sub_action == "cmd":
         cmd = parts[2]
         context.args = []
@@ -1485,11 +2350,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "route": route_info,
             "challenges": challenges_cmd,
             "challenge": challenge_info_cmd,
+            "duos": duos_cmd,
+            "duo": duo_info_cmd,
             "profile": profile,
+            "profiles": profiles_cmd,
             "leaderboard": leaderboard,
             "role": role_status,
             "admin": role_status,
             "rules": rules_command,
+            "points": rules_command,
             "commands": commands_command,
             "help": rules_command,
         }
@@ -1511,7 +2380,8 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 return
             pend_routes = info["pending_routes"]
             pend_chals = info.get("pending_challenges", [])
-            if not pend_routes and not pend_chals:
+            pend_hol = info.get("pending_holiday")
+            if not pend_routes and not pend_chals and not pend_hol:
                 await _render_screen(
                     update,
                     context,
@@ -1539,6 +2409,15 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     for c in pend_chals
                 ]
             )
+            if pend_hol is not None:
+                kb.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🏖️ Withdraw Holiday Climb #{pend_hol['submission_id']}",
+                            callback_data=f"gui:withdraw_holiday:{pend_hol['submission_id']}",
+                        )
+                    ]
+                )
             kb.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
             await _render_screen(
                 update,
@@ -1592,7 +2471,8 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await query.answer()
             subs = store.all_submissions(status_filter="all")
             csubs = store.all_challenge_submissions(status_filter="all")
-            if not subs and not csubs:
+            hsubs = store.all_holiday_submissions(status_filter="all")
+            if not subs and not csubs and not hsubs:
                 await _render_screen(
                     update,
                     context,
@@ -1620,11 +2500,22 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     for c in csubs[:10]
                 ]
             )
+            kb.extend(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"🏖️ #{h['id']} {h['full_name']} - Holiday Climb ({h['status']})"[:56],
+                            callback_data=f"gui:viewhsub:{h['id']}",
+                        )
+                    ]
+                    for h in hsubs[:10]
+                ]
+            )
             kb.append([InlineKeyboardButton("📋 Open Menu", callback_data="gui:menu")])
             await _render_screen(
                 update,
                 context,
-                "🔎 Select a route or challenge submission to view its proof & review card:",
+                "🔎 Select a route, challenge, or holiday submission to view its proof & review card:",
                 reply_markup=InlineKeyboardMarkup(kb),
             )
             return
@@ -1636,6 +2527,7 @@ async def gui_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "profilerequests": regrequests_cmd,
             "regrequests": regrequests_cmd,
             "routesetters": routesetters_cmd,
+            "holidaymode": holidaymode_cmd,
             "logs": logs_cmd,
             "export": export_results,
         }

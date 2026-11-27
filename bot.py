@@ -40,8 +40,16 @@ from common import (
     ADDROUTE_POINTS,
     ADDROUTE_ZONE,
     ADDROUTESETTER_INPUT,
+    ADJUSTPOINTS_DELTA,
+    ADJUSTPOINTS_REASON,
+    ADJUSTPOINTS_USER,
     CHALLENGE_REVIEW_REJECT_REASON,
+    CLIMBING_LEVEL_PRESETS,
+    CREATEDUO_NAME,
+    DEFAULT_DUO_WEEKLY_BONUS_POINTS,
+    DEFAULT_HOLIDAY_CLIMB_POINTS,
     DEFAULT_ROUTE_ACTIVE_DAYS,
+    DEFAULT_STREAK_BASE_POINTS,
     EDITCHALLENGE_DELETE_CONFIRM,
     EDITCHALLENGE_DESCRIPTION,
     EDITCHALLENGE_MENU,
@@ -49,10 +57,13 @@ from common import (
     EDITCHALLENGE_PHOTOS,
     EDITCHALLENGE_POINTS,
     EDITCHALLENGE_SELECT,
+    EDITPROFILE_ARKOSE,
     EDITPROFILE_CONFIRM,
     EDITPROFILE_EMAIL,
+    EDITPROFILE_LEVEL,
     EDITPROFILE_MENU,
     EDITPROFILE_NAME,
+    EDITPROFILE_PRIVACY,
     EDITPROFILE_USERNAME,
     EDITROUTE_CATEGORY,
     EDITROUTE_DELETE_CONFIRM,
@@ -63,14 +74,19 @@ from common import (
     EDITROUTE_POINTS,
     EDITROUTE_SELECT,
     EDITROUTE_ZONE,
+    FOUR_DAY_PERIOD_SECONDS,
     GUI_PROMPT_INPUT,
+    HOLIDAY_REVIEW_REJECT_REASON,
+    LEAVEDUO_CONFIRM,
     MAX_MEDIA_GROUP_SIZE,
     MAX_ROUTE_ACTIVE_DAYS,
     MAX_TELEGRAM_CAPTION_LENGTH,
     MAX_TELEGRAM_MESSAGE_LENGTH,
     MSG_COMMAND_FILTER,
+    REGISTER_ARKOSE,
     REGISTER_CONFIRM,
     REGISTER_EMAIL,
+    REGISTER_LEVEL,
     REGISTER_NAME,
     REGISTER_USERNAME,
     REVIEW_REJECT_REASON,
@@ -79,8 +95,10 @@ from common import (
     SQLITE_MAX_INT,
     SUBMIT_CHALLENGE,
     SUBMIT_CHALLENGE_PROOF,
+    SUBMIT_HOLIDAY_PROOF,
     SUBMIT_PROOF,
     SUBMIT_ROUTE,
+    WEEK_PERIOD_SECONDS,
     _admin_ids,
     _can_manage_routes,
     _clear_conversation_data,
@@ -152,10 +170,29 @@ from handlers.challenges import (
     view_challenge_submission_cmd,
     withdraw_challenge_cmd,
 )
+from handlers.duos import (
+    create_duo_entry,
+    createduo_cancel_callback,
+    createduo_name_text,
+    duo_info_cmd,
+    duo_view_callback,
+    duoreq_callback,
+    duos_cmd,
+    join_duo_cmd,
+    leave_duo_entry,
+    leaveduo_confirm_callback,
+)
 from handlers.general import (
     addroutesetter_cmd,
     addroutesetter_pick_callback,
     addroutesetter_text,
+    adjustpoints_cmd,
+    adjustpoints_delta_callback,
+    adjustpoints_delta_text,
+    adjustpoints_reason_callback,
+    adjustpoints_reason_text,
+    adjustpoints_user_callback,
+    adjustpoints_user_text,
     broadcast,
     cancel,
     cancel_idle,
@@ -165,11 +202,15 @@ from handlers.general import (
     gui_cancel_prompt_callback,
     gui_conversation_entry_callback,
     gui_prompt_input_text,
+    holiday_mode_callback,
+    holidaymode_cmd,
     leaderboard,
     logs_callback,
     logs_cmd,
     menu_command,
     profile,
+    profile_view_callback,
+    profiles_cmd,
     removeroutesetter_cmd,
     role_status,
     routesetter_callback,
@@ -178,18 +219,24 @@ from handlers.general import (
     start,
 )
 from handlers.registration import (
+    editprofile_arkose_text,
     editprofile_confirm_callback,
     editprofile_email_text,
+    editprofile_level_text,
     editprofile_menu_callback,
     editprofile_name_text,
     editprofile_start,
     editprofile_username_text,
+    register_arkose_callback,
+    register_arkose_text,
     register_back_to_name,
     register_back_to_username,
     register_cancel_callback,
     register_confirm_callback,
     register_confirm_text,
     register_email,
+    register_level_callback,
+    register_level_text,
     register_name,
     register_skip_username,
     register_start,
@@ -244,24 +291,33 @@ from handlers.routes import (
 )
 from handlers.submissions import (
     all_submissions_cmd,
+    holiday_review_callback,
+    holiday_review_cancel_reason_callback,
+    holiday_review_prompt_entry_callback,
+    holiday_review_reject_reason_text,
     pending,
     pending_callback,
+    receive_holiday_proof,
     receive_proof,
     reopen_submission_cmd,
     review,
     review_callback,
     review_cancel_reason_callback,
+    review_holiday_cmd,
     review_prompt_entry_callback,
     review_reject_reason_text,
+    submit_holiday_cancel_callback,
+    submit_holiday_start,
     submit_proof_nav_callback,
     submit_route_select_callback,
     submit_select_route,
     submit_start,
     view_submission,
     withdraw,
+    withdraw_holiday_cmd,
     zone_review_cmd,
 )
-from store import Challenge, LeagueStore, Route
+from store import Challenge, Duo, LeagueStore, Route
 
 LOGGER = logging.getLogger(__name__)
 
@@ -344,15 +400,19 @@ async def _post_init(application: Application) -> None:
         BotCommand("route", "View full info & pictures of a route"),
         BotCommand("challenges", "View climbing challenges"),
         BotCommand("challenge", "View full info & pictures of a challenge"),
+        BotCommand("duos", "View climbing duos (teams of 2)"),
+        BotCommand("duo", "View full info & participants of a duo"),
         BotCommand("submit", "Submit video proof for a route"),
         BotCommand("submitchallenge", "Submit a challenge (video, photo, or without proof)"),
+        BotCommand("submitholiday", "Submit holiday climb proof (when Holiday Mode is active)"),
         BotCommand("withdraw", "Withdraw a pending submission"),
         BotCommand("leaderboard", "View league rankings"),
         BotCommand("profile", "View your personal score and completed climbs"),
-        BotCommand("editprofile", "Edit your username or request profile changes"),
+        BotCommand("profiles", "Browse & visit other climbers' profiles"),
+        BotCommand("editprofile", "Edit your profile, level, Arkose link, or privacy"),
         BotCommand("register", "Join the league (@polytechnique.edu)"),
         BotCommand("role", "Check your role (Unregistered, Climber, Routesetter, Admin)"),
-        BotCommand("rules", "View competition rules & proof requirements"),
+        BotCommand("rules", "View competition rules, points & bonus dynamics"),
         BotCommand("commands", "View available slash commands for your role"),
         BotCommand("cancel", "Cancel current action"),
     ]
@@ -409,6 +469,12 @@ def build_application(
                 CommandHandler(
                     "submitchallenge", submit_challenge_start, filters=MSG_COMMAND_FILTER
                 ),
+                CommandHandler(
+                    "submitholiday", submit_holiday_start, filters=MSG_COMMAND_FILTER
+                ),
+                CommandHandler("createduo", create_duo_entry, filters=MSG_COMMAND_FILTER),
+                CommandHandler("leaveduo", leave_duo_entry, filters=MSG_COMMAND_FILTER),
+                CommandHandler("adjustpoints", adjustpoints_cmd, filters=MSG_COMMAND_FILTER),
                 CommandHandler("addroute", add_route_entry, filters=MSG_COMMAND_FILTER),
                 MessageHandler(addroute_caption_filter, add_route_caption_entry),
                 CommandHandler("editroute", edit_route_entry, filters=MSG_COMMAND_FILTER),
@@ -428,8 +494,12 @@ def build_application(
                     pattern=r"^creview:reject_reason:[0-9]+$",
                 ),
                 CallbackQueryHandler(
+                    holiday_review_prompt_entry_callback,
+                    pattern=r"^hreview:reject_reason:[0-9]+$",
+                ),
+                CallbackQueryHandler(
                     gui_conversation_entry_callback,
-                    pattern=r"^gui:cmd:(register|editprofile|submit|submitchallenge|addroute|editroute|addchallenge|editchallenge|addroutesetter|broadcast)$",
+                    pattern=r"^gui:cmd:(register|editprofile|submit|submitchallenge|submitholiday|createduo|leaveduo|addroute|editroute|addchallenge|editchallenge|addroutesetter|adjustpoints|broadcast)$",
                 ),
             ],
             states={
@@ -489,7 +559,8 @@ def build_application(
                 ],
                 REGISTER_CONFIRM: [
                     CallbackQueryHandler(
-                        register_confirm_callback, pattern=r"^reg:(confirm|back|cancel)$"
+                        register_confirm_callback,
+                        pattern=r"^reg:(confirm|set_level|set_arkose|back|cancel)$",
                     ),
                     MessageHandler(text_msg, register_confirm_text),
                     MessageHandler(
@@ -497,6 +568,40 @@ def build_application(
                         _non_text_prompt(
                             "Please tap Confirm & Register ✅, Back ⬅️, or Cancel ❌ above (or /cancel).",
                             REGISTER_CONFIRM,
+                            reply_markup=_nav_markup(
+                                back_cb="reg:back", cancel_cb="reg:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                REGISTER_LEVEL: [
+                    CallbackQueryHandler(
+                        register_level_callback,
+                        pattern=r"^reg:(level_preset:[0-9]+|clear_level|back|cancel)$",
+                    ),
+                    MessageHandler(text_msg, register_level_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please select a level preset button or type your climbing level as text, or /cancel.",
+                            REGISTER_LEVEL,
+                            reply_markup=_nav_markup(
+                                back_cb="reg:back", cancel_cb="reg:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                REGISTER_ARKOSE: [
+                    CallbackQueryHandler(
+                        register_arkose_callback,
+                        pattern=r"^reg:(clear_arkose|back|cancel)$",
+                    ),
+                    MessageHandler(text_msg, register_arkose_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please send your Arkose profile link as text, or tap Back / Cancel above (or /cancel).",
+                            REGISTER_ARKOSE,
                             reply_markup=_nav_markup(
                                 back_cb="reg:back", cancel_cb="reg:cancel"
                             ),
@@ -568,6 +673,56 @@ def build_application(
                         _non_text_prompt(
                             "Please send the new @polytechnique.edu email address as text, or /cancel.",
                             EDITPROFILE_EMAIL,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                EDITPROFILE_LEVEL: [
+                    CallbackQueryHandler(
+                        editprofile_menu_callback,
+                        pattern=r"^editprof:(level_preset:[0-9]+|clear_level|back|cancel)$",
+                    ),
+                    MessageHandler(text_msg, editprofile_level_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please select a climbing level button or send your level as text, or /cancel.",
+                            EDITPROFILE_LEVEL,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                EDITPROFILE_ARKOSE: [
+                    CallbackQueryHandler(
+                        editprofile_menu_callback,
+                        pattern=r"^editprof:(clear_arkose|back|cancel)$",
+                    ),
+                    MessageHandler(text_msg, editprofile_arkose_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please send your Arkose app profile link as text, or /cancel.",
+                            EDITPROFILE_ARKOSE,
+                            reply_markup=_nav_markup(
+                                back_cb="editprof:back", cancel_cb="editprof:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                EDITPROFILE_PRIVACY: [
+                    CallbackQueryHandler(
+                        editprofile_menu_callback,
+                        pattern=r"^editprof:(priv:(full_name|email|level|arkose|history)|back|cancel)$",
+                    ),
+                    MessageHandler(
+                        MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
+                        _non_text_prompt(
+                            "Please tap one of the privacy toggle buttons above, or Back / Cancel.",
+                            EDITPROFILE_PRIVACY,
                             reply_markup=_nav_markup(
                                 back_cb="editprof:back", cancel_cb="editprof:cancel"
                             ),
@@ -1115,6 +1270,111 @@ def build_application(
                         ),
                     ),
                 ],
+                CREATEDUO_NAME: [
+                    CallbackQueryHandler(
+                        createduo_cancel_callback, pattern=r"^createduo:cancel$"
+                    ),
+                    MessageHandler(text_msg, createduo_name_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please send your duo name as text, or /cancel.",
+                            CREATEDUO_NAME,
+                            reply_markup=_nav_markup(cancel_cb="createduo:cancel"),
+                        ),
+                    ),
+                ],
+                LEAVEDUO_CONFIRM: [
+                    CallbackQueryHandler(
+                        leaveduo_confirm_callback,
+                        pattern=r"^leaveduo:(confirm|cancel)$",
+                    ),
+                    MessageHandler(
+                        MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
+                        _non_text_prompt(
+                            "Please tap the Confirm Leave or Cancel button above, or /cancel.",
+                            LEAVEDUO_CONFIRM,
+                            reply_markup=_nav_markup(cancel_cb="leaveduo:cancel"),
+                        ),
+                    ),
+                ],
+                ADJUSTPOINTS_USER: [
+                    CallbackQueryHandler(
+                        adjustpoints_user_callback,
+                        pattern=r"^adjpts:(pick:[0-9]+|cancel)$",
+                    ),
+                    MessageHandler(text_msg, adjustpoints_user_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please select a climber above or send their Telegram ID / @username as text, or /cancel.",
+                            ADJUSTPOINTS_USER,
+                            reply_markup=_nav_markup(cancel_cb="adjpts:cancel"),
+                        ),
+                    ),
+                ],
+                ADJUSTPOINTS_DELTA: [
+                    CallbackQueryHandler(
+                        adjustpoints_delta_callback,
+                        pattern=r"^adjpts:(back|cancel)$",
+                    ),
+                    MessageHandler(text_msg, adjustpoints_delta_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please enter a non-zero integer to add or subtract (e.g. +15 or -10), or /cancel.",
+                            ADJUSTPOINTS_DELTA,
+                            reply_markup=_nav_markup(
+                                back_cb="adjpts:back", cancel_cb="adjpts:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                ADJUSTPOINTS_REASON: [
+                    CallbackQueryHandler(
+                        adjustpoints_reason_callback,
+                        pattern=r"^adjpts:(skip_reason|back|cancel)$",
+                    ),
+                    CommandHandler(
+                        "skip", adjustpoints_reason_text, filters=MSG_COMMAND_FILTER
+                    ),
+                    MessageHandler(text_msg, adjustpoints_reason_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please send the reason as text (or tap Skip Reason ➡️ / /skip), or /cancel.",
+                            ADJUSTPOINTS_REASON,
+                            reply_markup=_nav_markup(
+                                back_cb="adjpts:back", cancel_cb="adjpts:cancel"
+                            ),
+                        ),
+                    ),
+                ],
+                SUBMIT_HOLIDAY_PROOF: [
+                    CallbackQueryHandler(
+                        submit_holiday_cancel_callback,
+                        pattern=r"^subholiday:cancel$",
+                    ),
+                    MessageHandler(
+                        MSG_COMMAND_FILTER & filters.ALL & ~filters.COMMAND,
+                        receive_holiday_proof,
+                    ),
+                ],
+                HOLIDAY_REVIEW_REJECT_REASON: [
+                    CallbackQueryHandler(
+                        holiday_review_cancel_reason_callback,
+                        pattern=r"^hreview:cancel_reason$",
+                    ),
+                    MessageHandler(text_msg, holiday_review_reject_reason_text),
+                    MessageHandler(
+                        non_text_msg,
+                        _non_text_prompt(
+                            "Please send the rejection reason as text, or /cancel.",
+                            HOLIDAY_REVIEW_REJECT_REASON,
+                            reply_markup=_nav_markup(cancel_cb="hreview:cancel_reason"),
+                        ),
+                    ),
+                ],
             },
             fallbacks=[CommandHandler("cancel", cancel, filters=MSG_COMMAND_FILTER)],
             allow_reentry=True,
@@ -1151,7 +1411,9 @@ def build_application(
             CommandHandler("cancel", cancel_idle, filters=MSG_COMMAND_FILTER),
             CommandHandler("start", start, filters=MSG_COMMAND_FILTER),
             CommandHandler("menu", menu_command, filters=MSG_COMMAND_FILTER),
-            CommandHandler(["rules", "help"], rules_command, filters=MSG_COMMAND_FILTER),
+            CommandHandler(
+                ["rules", "help", "points"], rules_command, filters=MSG_COMMAND_FILTER
+            ),
             CommandHandler("commands", commands_command, filters=MSG_COMMAND_FILTER),
             CommandHandler(["role", "admin"], role_status, filters=MSG_COMMAND_FILTER),
             CommandHandler("routes", routes, filters=MSG_COMMAND_FILTER),
@@ -1160,11 +1422,18 @@ def build_application(
             CommandHandler(
                 ["challenge", "challengeinfo"], challenge_info_cmd, filters=MSG_COMMAND_FILTER
             ),
+            CommandHandler("duos", duos_cmd, filters=MSG_COMMAND_FILTER),
+            CommandHandler(["duo", "duoinfo"], duo_info_cmd, filters=MSG_COMMAND_FILTER),
+            CommandHandler("joinduo", join_duo_cmd, filters=MSG_COMMAND_FILTER),
             CommandHandler("withdraw", withdraw, filters=MSG_COMMAND_FILTER),
             CommandHandler(
                 "withdrawchallenge", withdraw_challenge_cmd, filters=MSG_COMMAND_FILTER
             ),
+            CommandHandler(
+                "withdrawholiday", withdraw_holiday_cmd, filters=MSG_COMMAND_FILTER
+            ),
             CommandHandler(["profile", "me"], profile, filters=MSG_COMMAND_FILTER),
+            CommandHandler("profiles", profiles_cmd, filters=MSG_COMMAND_FILTER),
             CommandHandler("pending", pending, filters=MSG_COMMAND_FILTER),
             CommandHandler(
                 ["submissions", "allsubmissions"],
@@ -1195,6 +1464,12 @@ def build_application(
                 reopen_challenge_submission_cmd,
                 filters=MSG_COMMAND_FILTER,
             ),
+            CommandHandler(
+                ["approveholiday", "rejectholiday"],
+                review_holiday_cmd,
+                filters=MSG_COMMAND_FILTER,
+            ),
+            CommandHandler("holidaymode", holidaymode_cmd, filters=MSG_COMMAND_FILTER),
             CommandHandler(
                 ["routesetters", "setters"], routesetters_cmd, filters=MSG_COMMAND_FILTER
             ),
@@ -1231,8 +1506,12 @@ def build_application(
                 pattern=r"^creview:(approve|reject|reject_now|back):[0-9]+$",
             ),
             CallbackQueryHandler(
+                holiday_review_callback,
+                pattern=r"^hreview:(approve|reject|reject_now|back):[0-9]+$",
+            ),
+            CallbackQueryHandler(
                 pending_callback,
-                pattern=r"^pending:(page:[0-9]+|review:(route:|challenge:)?[0-9]+|next(:(route:|challenge:)?[0-9]+)?)$",
+                pattern=r"^pending:(page:[0-9]+|review:(route:|challenge:|holiday:)?[0-9]+|next(:(route:|challenge:|holiday:)?[0-9]+)?)$",
             ),
             CallbackQueryHandler(
                 regreq_callback, pattern=r"^regreq:(approve|reject):[0-9]+$"
@@ -1240,6 +1519,18 @@ def build_application(
             CallbackQueryHandler(route_view_callback, pattern=r"^route:view:[0-9]+$"),
             CallbackQueryHandler(
                 challenge_view_callback, pattern=r"^challenge:view:[0-9]+$"
+            ),
+            CallbackQueryHandler(
+                duo_view_callback, pattern=r"^duo:(view|join):[0-9]+$"
+            ),
+            CallbackQueryHandler(
+                duoreq_callback, pattern=r"^duoreq:(approve|reject):[0-9]+$"
+            ),
+            CallbackQueryHandler(
+                profile_view_callback, pattern=r"^profile:view:[0-9]+$"
+            ),
+            CallbackQueryHandler(
+                holiday_mode_callback, pattern=r"^holiday:toggle:(on|off)$"
             ),
             CallbackQueryHandler(routesetter_callback, pattern=r"^rs:remove:[0-9]+$"),
             CallbackQueryHandler(
@@ -1249,7 +1540,7 @@ def build_application(
             CallbackQueryHandler(gui_callback, pattern=r"^gui:(?!cancel_prompt$)"),
             CallbackQueryHandler(
                 stale_addroute_callback,
-                pattern=r"^(addroute|editroute|addchal|editchal|subchal|subroute|reg|editprof|rs):|^(review|creview):cancel_reason$|^gui:cancel_prompt$",
+                pattern=r"^(addroute|editroute|addchal|editchal|subchal|subroute|subholiday|createduo|leaveduo|adjpts|reg|editprof|rs):|^(review|creview|hreview):cancel_reason$|^gui:cancel_prompt$",
             ),
         ]
     )

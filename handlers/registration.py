@@ -10,13 +10,19 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes, ConversationHandler
 
 from common import (
+    CLIMBING_LEVEL_PRESETS,
+    EDITPROFILE_ARKOSE,
     EDITPROFILE_CONFIRM,
     EDITPROFILE_EMAIL,
+    EDITPROFILE_LEVEL,
     EDITPROFILE_MENU,
     EDITPROFILE_NAME,
+    EDITPROFILE_PRIVACY,
     EDITPROFILE_USERNAME,
+    REGISTER_ARKOSE,
     REGISTER_CONFIRM,
     REGISTER_EMAIL,
+    REGISTER_LEVEL,
     REGISTER_NAME,
     REGISTER_USERNAME,
     _admin_ids,
@@ -217,6 +223,78 @@ async def register_cancel_callback(update: Update, context: ContextTypes.DEFAULT
     return ConversationHandler.END
 
 
+def _level_presets_keyboard(prefix: str, has_current: bool = False) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    batch: list[InlineKeyboardButton] = []
+    for idx, preset in enumerate(CLIMBING_LEVEL_PRESETS):
+        batch.append(
+            InlineKeyboardButton(preset, callback_data=f"{prefix}:level_preset:{idx}")
+        )
+        if len(batch) == 3:
+            rows.append(batch)
+            batch = []
+    if batch:
+        rows.append(batch)
+    if has_current:
+        rows.append(
+            [InlineKeyboardButton("🗑️ Clear Level", callback_data=f"{prefix}:clear_level")]
+        )
+    else:
+        rows.append(
+            [InlineKeyboardButton("Skip Level ➡️", callback_data=f"{prefix}:clear_level")]
+        )
+    rows.append(_nav_row(back_cb=f"{prefix}:back", cancel_cb=f"{prefix}:cancel"))
+    return InlineKeyboardMarkup(rows)
+
+
+def _register_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🧗 Set Level (Optional)", callback_data="reg:set_level"),
+                InlineKeyboardButton("🔗 Set Arkose Link (Optional)", callback_data="reg:set_arkose"),
+            ],
+            [InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm")],
+            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+        ]
+    )
+
+
+def _format_register_confirm_summary(context: ContextTypes.DEFAULT_TYPE) -> str:
+    full_name = context.user_data.get("full_name", "")
+    username = context.user_data.get("username")
+    email = context.user_data.get("email", "")
+    level = context.user_data.get("level")
+    arkose_link = context.user_data.get("arkose_link")
+    lines = [
+        "📋 Please confirm your registration details:",
+        f"• Full Name: {full_name}",
+        f"• Username: {_format_username_display(username)}",
+        f"• Email: {email}",
+    ]
+    if level:
+        lines.append(f"• Climbing Level: {level}")
+    if arkose_link:
+        lines.append(f"• Arkose Profile: {arkose_link}")
+    lines.append(
+        "\n⚠️ Warning: Please check your information carefully. Your full name and email address "
+        "cannot be freely modified after registration (any future changes to them will require admin approval)."
+    )
+    return "\n".join(lines)
+
+
+async def _show_register_confirm(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    await _render_screen(
+        update,
+        context,
+        _format_register_confirm_summary(context),
+        reply_markup=_register_confirm_keyboard(),
+    )
+    return REGISTER_CONFIRM
+
+
 async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Validate @polytechnique.edu email and display confirmation summary with warning."""
     if not update.effective_user or not update.effective_message:
@@ -232,7 +310,6 @@ async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return REGISTER_EMAIL
 
     full_name = context.user_data.get("full_name")
-    username = context.user_data.get("username")
     if not full_name:
         _clear_conversation_data(context)
         await _render_screen(
@@ -244,22 +321,7 @@ async def register_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
 
     context.user_data["email"] = email
-    summary_text = (
-        "📋 Please confirm your registration details:\n"
-        f"• Full Name: {full_name}\n"
-        f"• Username: {_format_username_display(username)}\n"
-        f"• Email: {email}\n\n"
-        "⚠️ Warning: Please check your information carefully. Your full name and email address "
-        "cannot be freely modified after registration (any future changes to them will require admin approval)."
-    )
-    kb = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm")],
-            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
-        ]
-    )
-    await _render_screen(update, context, summary_text, reply_markup=kb)
-    return REGISTER_CONFIRM
+    return await _show_register_confirm(update, context)
 
 
 async def _complete_registration(
@@ -268,6 +330,8 @@ async def _complete_registration(
     full_name = context.user_data.get("full_name")
     username = context.user_data.get("username")
     email = context.user_data.get("email")
+    level = context.user_data.get("level")
+    arkose_link = context.user_data.get("arkose_link")
     _clear_conversation_data(context)
     if not full_name or not email:
         await _render_screen(
@@ -278,7 +342,14 @@ async def _complete_registration(
         )
         return ConversationHandler.END
 
-    _store(context).register_student(user_id, full_name, email, username=username)
+    _store(context).register_student(
+        user_id,
+        full_name,
+        email,
+        username=username,
+        level=level,
+        arkose_link=arkose_link,
+    )
     _log_action(
         update,
         context,
@@ -300,7 +371,7 @@ async def _complete_registration(
 async def register_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Handle Confirm, Back, or Cancel buttons on the registration confirmation step."""
+    """Handle Confirm, Set Level, Set Arkose Link, Back, or Cancel buttons on REGISTER_CONFIRM."""
     query = update.callback_query
     if not query or not update.effective_user:
         return ConversationHandler.END
@@ -318,6 +389,42 @@ async def register_confirm_callback(
         await query.answer()
         return await _prompt_register_email(update, context)
 
+    if data == "reg:set_level":
+        await query.answer()
+        cur_lvl = context.user_data.get("level")
+        cur_note = f"\nCurrent level: {cur_lvl}" if cur_lvl else ""
+        await _render_screen(
+            update,
+            context,
+            "🧗 Select your climbing level (Arkose color / French grade) below, "
+            f"or type a custom level as text (or /cancel):{cur_note}",
+            reply_markup=_level_presets_keyboard("reg", has_current=bool(cur_lvl)),
+        )
+        return REGISTER_LEVEL
+
+    if data == "reg:set_arkose":
+        await query.answer()
+        cur_ark = context.user_data.get("arkose_link")
+        cur_note = f"\nCurrent link: {cur_ark}" if cur_ark else ""
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🗑️ Clear Arkose Link" if cur_ark else "Skip Arkose Link ➡️",
+                        callback_data="reg:clear_arkose",
+                    )
+                ],
+                _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
+            ]
+        )
+        await _render_screen(
+            update,
+            context,
+            f"🔗 Send your Arkose app profile link or username (or tap Skip/Clear below, or /cancel):{cur_note}",
+            reply_markup=kb,
+        )
+        return REGISTER_ARKOSE
+
     if data == "reg:confirm":
         await query.answer("Registration confirmed!")
         if query.message:
@@ -329,6 +436,93 @@ async def register_confirm_callback(
 
     await query.answer("Invalid action.", show_alert=True)
     return REGISTER_CONFIRM
+
+
+async def register_level_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle preset buttons, clear/skip, back, or cancel in REGISTER_LEVEL."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "reg:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "reg:back":
+        await query.answer()
+        return await _show_register_confirm(update, context)
+    if data == "reg:clear_level":
+        context.user_data["level"] = None
+        await query.answer("Level cleared.")
+        return await _show_register_confirm(update, context)
+    parts = data.split(":")
+    if len(parts) == 3 and parts[1] == "level_preset" and parts[2].isdigit():
+        idx = int(parts[2])
+        if 0 <= idx < len(CLIMBING_LEVEL_PRESETS):
+            context.user_data["level"] = CLIMBING_LEVEL_PRESETS[idx]
+            await query.answer(f"Level set to {CLIMBING_LEVEL_PRESETS[idx]}.")
+            return await _show_register_confirm(update, context)
+    await query.answer("Invalid selection.", show_alert=True)
+    return REGISTER_LEVEL
+
+
+async def register_level_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Save custom climbing level text during REGISTER_LEVEL and return to REGISTER_CONFIRM."""
+    if not update.effective_message:
+        return ConversationHandler.END
+    raw = _sanitize_single_line(update.effective_message.text or "")
+    if not raw or raw.lower() in {"none", "skip", "clear"}:
+        context.user_data["level"] = None
+    else:
+        context.user_data["level"] = raw
+    return await _show_register_confirm(update, context)
+
+
+async def register_arkose_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Handle clear/skip, back, or cancel in REGISTER_ARKOSE."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    data = query.data or ""
+    if data == "reg:cancel":
+        _clear_conversation_data(context)
+        await query.answer("Cancelled.")
+        await _render_screen(
+            update, context, "Cancelled.", reply_markup=_menu_button_markup()
+        )
+        return ConversationHandler.END
+    if data == "reg:back":
+        await query.answer()
+        return await _show_register_confirm(update, context)
+    if data == "reg:clear_arkose":
+        context.user_data["arkose_link"] = None
+        await query.answer("Arkose link cleared.")
+        return await _show_register_confirm(update, context)
+    await query.answer("Invalid action.", show_alert=True)
+    return REGISTER_ARKOSE
+
+
+async def register_arkose_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Save Arkose profile link during REGISTER_ARKOSE and return to REGISTER_CONFIRM."""
+    if not update.effective_message:
+        return ConversationHandler.END
+    raw = _sanitize_single_line(update.effective_message.text or "")
+    if not raw or raw.lower() in {"none", "skip", "clear"}:
+        context.user_data["arkose_link"] = None
+    else:
+        context.user_data["arkose_link"] = raw
+    return await _show_register_confirm(update, context)
 
 
 async def register_confirm_text(
@@ -349,19 +543,25 @@ async def register_confirm_text(
         )
         return ConversationHandler.END
 
-    kb = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("Confirm & Register ✅", callback_data="reg:confirm")],
-            _nav_row(back_cb="reg:back", cancel_cb="reg:cancel"),
-        ]
-    )
     await _render_screen(
         update,
         context,
         "Please tap Confirm & Register ✅, Back ⬅️, or Cancel ❌ below (or reply 'confirm' or /cancel).",
-        reply_markup=kb,
+        reply_markup=_register_confirm_keyboard(),
     )
     return REGISTER_CONFIRM
+
+
+def _format_privacy_summary(context: ContextTypes.DEFAULT_TYPE, existing: sqlite3.Row) -> str:
+    flags = [
+        ("Full Name", bool(context.user_data.get("editprof_pub_full_name", existing["pub_full_name"]))),
+        ("Email", bool(context.user_data.get("editprof_pub_email", existing["pub_email"]))),
+        ("Level", bool(context.user_data.get("editprof_pub_level", existing["pub_level"]))),
+        ("Arkose", bool(context.user_data.get("editprof_pub_arkose", existing["pub_arkose"]))),
+        ("History", bool(context.user_data.get("editprof_pub_history", existing["pub_history"]))),
+    ]
+    pub_list = [label for label, is_pub in flags if is_pub]
+    return ", ".join(pub_list) if pub_list else "None (only username & score)"
 
 
 def _format_editprofile_menu_text(
@@ -374,13 +574,18 @@ def _format_editprofile_menu_text(
     draft_name = str(context.user_data.get("editprof_full_name") or existing["full_name"])
     draft_user = context.user_data.get("editprof_username")
     draft_email = str(context.user_data.get("editprof_email") or existing["email"])
+    draft_level = context.user_data.get("editprof_level")
+    draft_arkose = context.user_data.get("editprof_arkose_link")
+
+    lvl_tag = " (modified)" if draft_level != existing["level"] else ""
+    ark_tag = " (modified)" if draft_arkose != existing["arkose_link"] else ""
 
     if is_admin:
         name_tag = " (modified)" if draft_name != existing["full_name"] else ""
         user_tag = " (modified)" if draft_user != existing["username"] else ""
         email_tag = " (modified)" if draft_email != existing["email"] else ""
         info_note = (
-            "ℹ️ As an admin, all profile changes (full name, username, and email) "
+            "ℹ️ As an admin, all profile changes (full name, username, email, level, Arkose link, and privacy) "
             "are applied immediately after confirmation."
         )
     else:
@@ -388,7 +593,7 @@ def _format_editprofile_menu_text(
         user_tag = " (modified)" if draft_user != existing["username"] else ""
         email_tag = " (modified — requires admin approval)" if draft_email != existing["email"] else ""
         info_note = (
-            "ℹ️ Username updates are applied immediately after confirmation. "
+            "ℹ️ Username, Climbing Level, Arkose Link, and Privacy updates are applied immediately. "
             "Modifying your Full Name or Email requires admin approval."
         )
 
@@ -397,6 +602,9 @@ def _format_editprofile_menu_text(
         f"• Full Name: {draft_name}{name_tag}",
         f"• Username: {_format_username_display(draft_user)}{user_tag}",
         f"• Email: {draft_email}{email_tag}",
+        f"• Climbing Level: {draft_level or 'Not set'}{lvl_tag}",
+        f"• Arkose Profile Link: {draft_arkose or 'Not set'}{ark_tag}",
+        f"• Public Info: {_format_privacy_summary(context, existing)}",
         "",
         info_note,
     ]
@@ -420,11 +628,16 @@ def _editprofile_menu_keyboard(
         ],
         [
             InlineKeyboardButton("📧 Email", callback_data="editprof:field:email"),
+            InlineKeyboardButton("🧗 Level", callback_data="editprof:field:level"),
+        ],
+        [
+            InlineKeyboardButton("🔗 Arkose Link", callback_data="editprof:field:arkose"),
+            InlineKeyboardButton("🔒 Privacy Settings", callback_data="editprof:field:privacy"),
         ],
     ]
     if draft_user is not None:
-        rows[1].append(
-            InlineKeyboardButton("🗑️ Clear Username", callback_data="editprof:clear_username")
+        rows.append(
+            [InlineKeyboardButton("🗑️ Clear Username", callback_data="editprof:clear_username")]
         )
     rows.append(
         [
@@ -433,6 +646,68 @@ def _editprofile_menu_keyboard(
         ]
     )
     return InlineKeyboardMarkup(rows)
+
+
+def _format_privacy_settings_screen(
+    existing: sqlite3.Row, context: ContextTypes.DEFAULT_TYPE
+) -> tuple[str, InlineKeyboardMarkup]:
+    pub_name = bool(context.user_data.get("editprof_pub_full_name", existing["pub_full_name"]))
+    pub_email = bool(context.user_data.get("editprof_pub_email", existing["pub_email"]))
+    pub_level = bool(context.user_data.get("editprof_pub_level", existing["pub_level"]))
+    pub_arkose = bool(context.user_data.get("editprof_pub_arkose", existing["pub_arkose"]))
+    pub_history = bool(context.user_data.get("editprof_pub_history", existing["pub_history"]))
+
+    def _badge(flag: bool) -> str:
+        return "✅ Public" if flag else "🔒 Private"
+
+    text = (
+        "🔒 Profile Privacy Settings\n\n"
+        "Choose which fields are visible when other climbers or routesetters visit your profile "
+        "(Note: your display name, rank, and total score are always visible on the leaderboard, "
+        "and league admins can always see all profile information):\n\n"
+        f"• Full Name: {_badge(pub_name)}\n"
+        f"• Email Address: {_badge(pub_email)}\n"
+        f"• Climbing Level: {_badge(pub_level)}\n"
+        f"• Arkose Profile Link: {_badge(pub_arkose)}\n"
+        f"• Completed Climbs, Duo & History: {_badge(pub_history)}\n\n"
+        "Tap a field below to toggle its visibility:"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"Full Name: {_badge(pub_name)}",
+                    callback_data="editprof:priv:full_name",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Email: {_badge(pub_email)}",
+                    callback_data="editprof:priv:email",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Climbing Level: {_badge(pub_level)}",
+                    callback_data="editprof:priv:level",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Arkose Link: {_badge(pub_arkose)}",
+                    callback_data="editprof:priv:arkose",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Climbs & History: {_badge(pub_history)}",
+                    callback_data="editprof:priv:history",
+                )
+            ],
+            _nav_row(back_cb="editprof:back", cancel_cb="editprof:cancel"),
+        ]
+    )
+    return text, kb
 
 
 async def _send_editprofile_menu(
@@ -493,6 +768,17 @@ async def editprofile_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         str(existing["username"]) if existing["username"] is not None else None
     )
     context.user_data["editprof_email"] = str(existing["email"])
+    context.user_data["editprof_level"] = (
+        str(existing["level"]) if existing["level"] is not None else None
+    )
+    context.user_data["editprof_arkose_link"] = (
+        str(existing["arkose_link"]) if existing["arkose_link"] is not None else None
+    )
+    context.user_data["editprof_pub_full_name"] = bool(existing["pub_full_name"])
+    context.user_data["editprof_pub_email"] = bool(existing["pub_email"])
+    context.user_data["editprof_pub_level"] = bool(existing["pub_level"])
+    context.user_data["editprof_pub_arkose"] = bool(existing["pub_arkose"])
+    context.user_data["editprof_pub_history"] = bool(existing["pub_history"])
     return await _send_editprofile_menu(update, user_id, context)
 
 
@@ -529,6 +815,16 @@ async def editprofile_menu_callback(
         await query.answer("Username cleared in draft.")
         return await _send_editprofile_menu(update, user_id, context)
 
+    if data == "editprof:clear_level":
+        context.user_data["editprof_level"] = None
+        await query.answer("Climbing level cleared in draft.")
+        return await _send_editprofile_menu(update, user_id, context)
+
+    if data == "editprof:clear_arkose":
+        context.user_data["editprof_arkose_link"] = None
+        await query.answer("Arkose link cleared in draft.")
+        return await _send_editprofile_menu(update, user_id, context)
+
     if data == "editprof:field:username":
         await query.answer()
         kb = InlineKeyboardMarkup(
@@ -544,6 +840,85 @@ async def editprofile_menu_callback(
             reply_markup=kb,
         )
         return EDITPROFILE_USERNAME
+
+    if data == "editprof:field:level":
+        await query.answer()
+        cur_lvl = context.user_data.get("editprof_level")
+        cur_note = f"\nCurrent level: {cur_lvl}" if cur_lvl else ""
+        await _render_screen(
+            update,
+            context,
+            "🧗 Select your climbing level (Arkose color / French grade) below, "
+            f"or send a custom level as text (or /cancel):{cur_note}",
+            reply_markup=_level_presets_keyboard("editprof", has_current=bool(cur_lvl)),
+        )
+        return EDITPROFILE_LEVEL
+
+    if data == "editprof:field:arkose":
+        await query.answer()
+        cur_ark = context.user_data.get("editprof_arkose_link")
+        cur_note = f"\nCurrent link: {cur_ark}" if cur_ark else ""
+        rows: list[list[InlineKeyboardButton]] = []
+        if cur_ark:
+            rows.append(
+                [InlineKeyboardButton("🗑️ Clear Arkose Link", callback_data="editprof:clear_arkose")]
+            )
+        rows.append(_nav_row(back_cb="editprof:back", cancel_cb="editprof:cancel"))
+        await _render_screen(
+            update,
+            context,
+            f"🔗 Send your Arkose app profile link or username (or send 'none' to clear, or /cancel):{cur_note}",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return EDITPROFILE_ARKOSE
+
+    if data == "editprof:field:privacy":
+        await query.answer()
+        text, kb = _format_privacy_settings_screen(existing, context)
+        await _render_screen(update, context, text, reply_markup=kb)
+        return EDITPROFILE_PRIVACY
+
+    if data.startswith("editprof:level_preset:"):
+        parts = data.split(":")
+        if len(parts) == 3 and parts[2].isdigit():
+            idx = int(parts[2])
+            if 0 <= idx < len(CLIMBING_LEVEL_PRESETS):
+                context.user_data["editprof_level"] = CLIMBING_LEVEL_PRESETS[idx]
+                await query.answer(f"Level set to {CLIMBING_LEVEL_PRESETS[idx]}.")
+                return await _send_editprofile_menu(update, user_id, context)
+        await query.answer("Invalid preset.", show_alert=True)
+        return EDITPROFILE_LEVEL
+
+    if data.startswith("editprof:priv:"):
+        field_key = data.split(":", 2)[2]
+        key_map = {
+            "full_name": ("editprof_pub_full_name", "pub_full_name"),
+            "email": ("editprof_pub_email", "pub_email"),
+            "level": ("editprof_pub_level", "pub_level"),
+            "arkose": ("editprof_pub_arkose", "pub_arkose"),
+            "history": ("editprof_pub_history", "pub_history"),
+        }
+        if field_key not in key_map:
+            await query.answer("Invalid privacy field.", show_alert=True)
+            return EDITPROFILE_PRIVACY
+        ud_key, db_col = key_map[field_key]
+        cur_val = bool(context.user_data.get(ud_key, existing[db_col]))
+        new_val = not cur_val
+        context.user_data[ud_key] = new_val
+        store.update_student_privacy(user_id, **{db_col: new_val})
+        _log_action(
+            update,
+            context,
+            "edit_profile_privacy",
+            target_type="user",
+            target_id=user_id,
+            details=f"Set {db_col}={'public' if new_val else 'private'}",
+        )
+        refreshed = store.get_student(user_id) or existing
+        await query.answer(f"Updated to {'Public' if new_val else 'Private'}.")
+        text, kb = _format_privacy_settings_screen(refreshed, context)
+        await _render_screen(update, context, text, reply_markup=kb)
+        return EDITPROFILE_PRIVACY
 
     if data in {"editprof:field:name", "editprof:field:email"}:
         is_admin = _is_admin(update)
@@ -586,12 +961,16 @@ async def editprofile_menu_callback(
         draft_name = str(context.user_data.get("editprof_full_name") or existing["full_name"])
         draft_user = context.user_data.get("editprof_username")
         draft_email = str(context.user_data.get("editprof_email") or existing["email"])
+        draft_level = context.user_data.get("editprof_level")
+        draft_arkose = context.user_data.get("editprof_arkose_link")
 
         name_changed = draft_name != str(existing["full_name"])
         user_changed = draft_user != existing["username"]
         email_changed = draft_email != str(existing["email"])
+        level_changed = draft_level != existing["level"]
+        arkose_changed = draft_arkose != existing["arkose_link"]
 
-        if not (name_changed or user_changed or email_changed):
+        if not (name_changed or user_changed or email_changed or level_changed or arkose_changed):
             await query.answer("You haven't changed any fields yet.", show_alert=True)
             return EDITPROFILE_MENU
 
@@ -616,19 +995,22 @@ async def editprofile_menu_callback(
         elif name_changed or email_changed:
             action_note = (
                 "⚠️ Warning: Your full name and email address cannot be freely modified. "
-                "Confirming will submit these changes as a request to the admins for approval."
+                "Confirming will submit these changes as a request to the admins for approval "
+                "(any level/Arkose link updates will be saved immediately)."
             )
         else:
             action_note = (
                 "⚠️ Warning: Your full name and email address cannot be freely modified "
-                "(only your username was changed, which will be saved immediately)."
+                "(only your non-restricted profile fields were changed, which will be saved immediately)."
             )
 
         confirm_text = (
             "📋 Please confirm your updated profile details:\n"
             f"• Full Name: {draft_name}\n"
             f"• Username: {_format_username_display(draft_user)}\n"
-            f"• Email: {draft_email}\n\n"
+            f"• Email: {draft_email}\n"
+            f"• Climbing Level: {draft_level or 'Not set'}\n"
+            f"• Arkose Profile Link: {draft_arkose or 'Not set'}\n\n"
             f"{action_note}"
         )
         kb = InlineKeyboardMarkup(
@@ -711,10 +1093,38 @@ async def editprofile_email_text(
     return await _send_editprofile_menu(update, update.effective_user.id, context)
 
 
+async def editprofile_level_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Save or clear draft climbing level during /editprofile."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    raw = _sanitize_single_line(update.effective_message.text or "")
+    if not raw or raw.lower() in {"none", "skip", "clear"}:
+        context.user_data["editprof_level"] = None
+    else:
+        context.user_data["editprof_level"] = raw
+    return await _send_editprofile_menu(update, update.effective_user.id, context)
+
+
+async def editprofile_arkose_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Save or clear draft Arkose profile link during /editprofile."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    raw = _sanitize_single_line(update.effective_message.text or "")
+    if not raw or raw.lower() in {"none", "skip", "clear"}:
+        context.user_data["editprof_arkose_link"] = None
+    else:
+        context.user_data["editprof_arkose_link"] = raw
+    return await _send_editprofile_menu(update, update.effective_user.id, context)
+
+
 async def editprofile_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
-    """Apply confirmed profile edits (instant for username-only, admin request for name/email)."""
+    """Apply confirmed profile edits (instant for username/level/arkose, admin request for name/email)."""
     query = update.callback_query
     if not query or not query.message or not update.effective_user:
         return ConversationHandler.END
@@ -746,34 +1156,57 @@ async def editprofile_confirm_callback(
     draft_name = str(context.user_data.get("editprof_full_name") or existing["full_name"])
     draft_user = context.user_data.get("editprof_username")
     draft_email = str(context.user_data.get("editprof_email") or existing["email"])
+    draft_level = context.user_data.get("editprof_level")
+    draft_arkose = context.user_data.get("editprof_arkose_link")
     _clear_conversation_data(context)
 
     name_changed = draft_name != str(existing["full_name"])
     email_changed = draft_email != str(existing["email"])
 
     if not name_changed and not email_changed:
-        store.update_student_username(user_id, draft_user)
+        store.update_student_profile_extras(
+            user_id,
+            username=draft_user,
+            level=draft_level,
+            arkose_link=draft_arkose,
+        )
         _log_action(
             update,
             context,
             "edit_profile_username",
             target_type="user",
             target_id=user_id,
-            details=f"Username set to {_format_short_username(draft_user)}",
+            details=(
+                f"Username={_format_short_username(draft_user)}, "
+                f"Level={draft_level or 'none'}, Arkose={draft_arkose or 'none'}"
+            ),
         )
         await query.answer("Profile updated!")
         u_label = f"@{draft_user}" if draft_user else "cleared (full name will be shown)"
+        extra_lines = []
+        if draft_level != existing["level"]:
+            extra_lines.append(f"• Climbing Level: {draft_level or 'Not set'}")
+        if draft_arkose != existing["arkose_link"]:
+            extra_lines.append(f"• Arkose Profile Link: {draft_arkose or 'Not set'}")
+        extra_suffix = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
         await _render_screen(
             update,
             context,
-            f"✅ Profile updated! Your leaderboard username is now {u_label}.",
+            f"✅ Profile updated! Your leaderboard username is now {u_label}.{extra_suffix}",
             reply_markup=_menu_button_markup(),
             track=False,
         )
         return ConversationHandler.END
 
     if _is_admin(update):
-        store.register_student(user_id, draft_name, draft_email, username=draft_user)
+        store.register_student(
+            user_id,
+            draft_name,
+            draft_email,
+            username=draft_user,
+            level=draft_level,
+            arkose_link=draft_arkose,
+        )
         _log_action(
             update,
             context,
@@ -789,12 +1222,20 @@ async def editprofile_confirm_callback(
             "✅ Profile updated!\n"
             f"• Full Name: {draft_name}\n"
             f"• Username: {_format_username_display(draft_user)}\n"
-            f"• Email: {draft_email}",
+            f"• Email: {draft_email}\n"
+            f"• Climbing Level: {draft_level or 'Not set'}\n"
+            f"• Arkose Profile Link: {draft_arkose or 'Not set'}",
             reply_markup=_menu_button_markup(),
             track=False,
         )
         return ConversationHandler.END
 
+    # Save level & Arkose link immediately even when name/email go to admin approval
+    store.update_student_profile_extras(
+        user_id,
+        level=draft_level,
+        arkose_link=draft_arkose,
+    )
     try:
         req_id = store.create_registration_request(
             user_id, draft_name, draft_user, draft_email

@@ -10,11 +10,14 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes, ConversationHandler
 
 from common import (
+    HOLIDAY_REVIEW_REJECT_REASON,
     REVIEW_REJECT_REASON,
+    SUBMIT_HOLIDAY_PROOF,
     SUBMIT_PROOF,
     SUBMIT_ROUTE,
     _admin_ids,
     _clear_conversation_data,
+    _extract_photo_info,
     _extract_video_info,
     _is_admin,
     _log_action,
@@ -26,6 +29,7 @@ from common import (
     _render_screen,
     _sanitize_single_line,
     _store,
+    _with_menu_button,
 )
 from handlers.challenges import send_pending_challenge_review_card
 from store import LeagueStore, Route
@@ -42,7 +46,7 @@ def _truncate_button_label(text: str, max_len: int = 56) -> str:
 
 
 def _unified_pending_items(store: LeagueStore) -> list[dict[str, Any]]:
-    """Return all pending route and challenge submissions merged chronologically."""
+    """Return all pending route, challenge, and holiday submissions merged chronologically."""
     items: list[dict[str, Any]] = []
     for row in store.pending_submissions():
         items.append(
@@ -68,13 +72,35 @@ def _unified_pending_items(store: LeagueStore) -> list[dict[str, Any]]:
                 "row": row,
             }
         )
-    items.sort(key=lambda item: (item["submitted_at"], 0 if item["kind"] == "route" else 1, item["id"]))
+    holiday_pts = store.get_holiday_climb_points()
+    for row in store.pending_holiday_submissions():
+        items.append(
+            {
+                "kind": "holiday",
+                "id": int(row["id"]),
+                "submitted_at": str(row["submitted_at"] or ""),
+                "full_name": str(row["full_name"]),
+                "title": "Holiday Climb",
+                "points": holiday_pts,
+                "row": row,
+            }
+        )
+    kind_order = {"route": 0, "challenge": 1, "holiday": 2}
+    items.sort(
+        key=lambda item: (
+            item["submitted_at"],
+            kind_order.get(item["kind"], 9),
+            item["id"],
+        )
+    )
     return items
 
 
 def _format_pending_line(item: dict[str, Any]) -> str:
     if item["kind"] == "challenge":
         return f"🎯 Challenge #{item['id']} {item['full_name']} - {item['title']} ({item['points']} pts)"
+    if item["kind"] == "holiday":
+        return f"🏖️ Holiday #{item['id']} {item['full_name']} - {item['title']} ({item['points']} pts)"
     return f"#{item['id']} {item['full_name']} - {item['title']} ({item['points']} pts)"
 
 
@@ -97,6 +123,11 @@ def _pending_list_keyboard(
                 f"🎯 #{item['id']} {item['full_name']} — {item['title']} ({item['points']} pts)"
             )
             cb = f"pending:review:challenge:{item['id']}"
+        elif item["kind"] == "holiday":
+            label = _truncate_button_label(
+                f"🏖️ #{item['id']} {item['full_name']} — {item['title']} ({item['points']} pts)"
+            )
+            cb = f"pending:review:holiday:{item['id']}"
         else:
             label = _truncate_button_label(
                 f"🎥 #{item['id']} {item['full_name']} — {item['title']} ({item['points']} pts)"
@@ -164,10 +195,34 @@ def _video_prompt_for_route(route: Route) -> str:
     )
 
 
+def _holiday_redirect_markup() -> InlineKeyboardMarkup:
+    return _with_menu_button(
+        InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🏖️ Submit Holiday Climb",
+                        callback_data="gui:cmd:submitholiday",
+                    )
+                ]
+            ]
+        )
+    )
+
+
 async def _validate_and_prepare_route_submission(
     update: Update, context: ContextTypes.DEFAULT_TYPE, route_id: int
 ) -> int:
     store = _store(context)
+    if store.is_holiday_mode():
+        await _render_screen(
+            update,
+            context,
+            "🏖️ Holiday Mode is currently active! Normal route submissions, 4-day periods, and challenges are temporarily paused.\n\n"
+            "Instead, you can submit a video or picture proving you climbed during the holidays (use /submitholiday or tap 🏖️ Submit Holiday Climb below)!",
+            reply_markup=_holiday_redirect_markup(),
+        )
+        return ConversationHandler.END
     route = store.get_route(route_id)
     if route is None or not route.active:
         await _render_screen(
@@ -217,6 +272,15 @@ async def prompt_open_routes_for_submit(
             context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    if store.is_holiday_mode():
+        await _render_screen(
+            update,
+            context,
+            "🏖️ Holiday Mode is currently active! Normal route submissions, 4-day periods, and challenges are temporarily paused.\n\n"
+            "Instead, you can submit a video or picture proving you climbed during the holidays (use /submitholiday or tap 🏖️ Submit Holiday Climb below)!",
+            reply_markup=_holiday_redirect_markup(),
         )
         return ConversationHandler.END
 
@@ -549,6 +613,8 @@ async def receive_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             err_msg = "You have already completed this route."
         elif str(e) == "already_pending":
             err_msg = "You already have a pending submission for this route."
+        elif str(e) == "holiday_mode_active":
+            err_msg = "🏖️ Holiday Mode is currently active! Normal route submissions are paused. Use /submitholiday instead."
         else:
             err_msg = "Unable to submit: route is no longer active."
         await _render_screen(
@@ -796,7 +862,7 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if action == "review":
-        if len(parts) == 4 and parts[2] in {"route", "challenge"}:
+        if len(parts) == 4 and parts[2] in {"route", "challenge", "holiday"}:
             kind = parts[2]
             sub_id = _parse_positive_int(parts[3])
         elif len(parts) == 3:
@@ -816,6 +882,17 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 return
             await query.answer()
             await send_pending_challenge_review_card(
+                context.bot, store, update.effective_chat.id, query.message, sub
+            )
+            return
+
+        if kind == "holiday":
+            sub = store.get_holiday_submission(sub_id)
+            if sub is None or str(sub["status"]) != "pending":
+                await query.answer("This submission was already reviewed.", show_alert=True)
+                return
+            await query.answer()
+            await send_pending_holiday_review_card(
                 context.bot, store, update.effective_chat.id, query.message, sub
             )
             return
@@ -843,7 +920,7 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         after_key: Optional[tuple[str, int]] = None
-        if len(parts) == 4 and parts[2] in {"route", "challenge"}:
+        if len(parts) == 4 and parts[2] in {"route", "challenge", "holiday"}:
             aid = _parse_positive_int(parts[3])
             if aid is not None:
                 after_key = (parts[2], aid)
@@ -867,6 +944,10 @@ async def pending_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await query.answer()
         if target["kind"] == "challenge":
             await send_pending_challenge_review_card(
+                context.bot, store, update.effective_chat.id, query.message, target["row"]
+            )
+        elif target["kind"] == "holiday":
+            await send_pending_holiday_review_card(
                 context.bot, store, update.effective_chat.id, query.message, target["row"]
             )
         else:
@@ -1737,3 +1818,814 @@ async def reopen_submission_cmd(update: Update, context: ContextTypes.DEFAULT_TY
         )
     except Exception:
         LOGGER.warning("Failed to notify student %s about reopened submission", sub["telegram_id"])
+
+
+# ---------------------------------------------------------------------------
+# Holiday Mode Submissions & Review (/submitholiday, /withdrawholiday, hreview:*)
+# ---------------------------------------------------------------------------
+
+
+def _extract_holiday_proof_info(message: Any) -> Optional[tuple[str, str]]:
+    """Extracts (file_id, media_type) for holiday climb proof: accepts video OR photo."""
+    vid = _extract_video_info(message)
+    if vid is not None:
+        return vid
+    photo = _extract_photo_info(message)
+    if photo is not None:
+        return photo
+    return None
+
+
+def _format_holiday_submission_caption(
+    submission_id: int,
+    student_name: str,
+    student_id: int,
+    points: int,
+    status: str = "pending",
+    rejection_reason: Optional[str] = None,
+) -> str:
+    caption = (
+        f"🏖️ Holiday Climb Submission #{submission_id}\n"
+        f"Student: {student_name} (ID: {student_id})\n"
+        f"Points: {points} pts"
+    )
+    if status != "pending":
+        caption += f"\nStatus: {status.upper()}"
+        if rejection_reason:
+            caption += f"\nReason: {rejection_reason}"
+    return caption
+
+
+def _holiday_review_keyboard(
+    submission_id: int, *, include_pending_nav: bool = False
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                "Approve ✅", callback_data=f"hreview:approve:{submission_id}"
+            ),
+            InlineKeyboardButton(
+                "Reject ❌", callback_data=f"hreview:reject:{submission_id}"
+            ),
+        ]
+    ]
+    if include_pending_nav:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "⏭️ Next Pending",
+                    callback_data=f"pending:next:holiday:{submission_id}",
+                ),
+                InlineKeyboardButton("📋 Pending List", callback_data="pending:page:0"),
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_holiday_submission_to_admin(
+    bot: Bot,
+    admin_id: int,
+    submission_id: int,
+    student_name: str,
+    student_id: int,
+    points: int,
+    file_id: str,
+    media_type: str = "video",
+    status: str = "pending",
+    rejection_reason: Optional[str] = None,
+    *,
+    include_pending_nav: bool = False,
+) -> Optional[tuple[int, bool]]:
+    caption = _format_holiday_submission_caption(
+        submission_id=submission_id,
+        student_name=student_name,
+        student_id=student_id,
+        points=points,
+        status=status,
+        rejection_reason=rejection_reason,
+    )
+    keyboard = (
+        _holiday_review_keyboard(submission_id, include_pending_nav=include_pending_nav)
+        if status == "pending"
+        else None
+    )
+    is_caption = True
+    if media_type == "photo":
+        sent = await bot.send_photo(
+            chat_id=admin_id,
+            photo=file_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    elif media_type == "video_note":
+        await bot.send_video_note(chat_id=admin_id, video_note=file_id)
+        sent = await bot.send_message(
+            chat_id=admin_id, text=caption, reply_markup=keyboard
+        )
+        is_caption = False
+    elif media_type == "document":
+        sent = await bot.send_document(
+            chat_id=admin_id,
+            document=file_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    elif media_type == "animation":
+        sent = await bot.send_animation(
+            chat_id=admin_id,
+            animation=file_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    else:
+        sent = await bot.send_video(
+            chat_id=admin_id,
+            video=file_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    msg_id = getattr(sent, "message_id", None)
+    if isinstance(msg_id, int):
+        return msg_id, is_caption
+    return None
+
+
+async def send_pending_holiday_review_card(
+    bot: Bot,
+    store: LeagueStore,
+    chat_id: int,
+    fallback_message: Any,
+    sub: sqlite3.Row,
+) -> None:
+    """Send a pending holiday submission's proof & review card and track it for multi-admin sync."""
+    sub_id = int(sub["id"])
+    pts = (
+        int(sub["awarded_points"])
+        if sub["awarded_points"] is not None
+        else store.get_holiday_climb_points()
+    )
+    try:
+        sent_info = await _send_holiday_submission_to_admin(
+            bot=bot,
+            admin_id=chat_id,
+            submission_id=sub_id,
+            student_name=str(sub["full_name"]),
+            student_id=int(sub["telegram_id"]),
+            points=pts,
+            file_id=str(sub["file_id"]),
+            media_type=str(sub["media_type"] or "video"),
+            status=str(sub["status"]),
+            rejection_reason=sub["rejection_reason"],
+            include_pending_nav=True,
+        )
+        if sent_info is not None and str(sub["status"]) == "pending":
+            msg_id, is_caption = sent_info
+            store.record_admin_holiday_review_message(sub_id, chat_id, msg_id, is_caption)
+    except Exception:
+        LOGGER.warning("Failed to send pending holiday submission %s proof to admin", sub_id)
+        caption = _format_holiday_submission_caption(
+            submission_id=sub_id,
+            student_name=str(sub["full_name"]),
+            student_id=int(sub["telegram_id"]),
+            points=pts,
+            status=str(sub["status"]),
+        )
+        sent = await fallback_message.reply_text(
+            f"{caption}\n\n⚠️ Could not load proof preview.",
+            reply_markup=_holiday_review_keyboard(sub_id, include_pending_nav=True),
+        )
+        msg_id = getattr(sent, "message_id", None)
+        if isinstance(msg_id, int) and str(sub["status"]) == "pending":
+            store.record_admin_holiday_review_message(sub_id, chat_id, msg_id, False)
+
+
+async def submit_holiday_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Enter Holiday Mode submission flow (/submitholiday or gui:cmd:submitholiday)."""
+    if not update.effective_user:
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    store = _store(context)
+    user_id = update.effective_user.id
+    if not store.is_registered(user_id):
+        await _render_screen(
+            update,
+            context,
+            "Please register first with /register.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    if not store.is_holiday_mode():
+        await _render_screen(
+            update,
+            context,
+            "🏖️ Holiday Mode is not currently active.\n"
+            "Use /submit <route_id> or /submitchallenge <challenge_id> for regular league climbs!",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+
+    status = store.get_student_holiday_status(user_id)
+    if status == "approved":
+        await _render_screen(
+            update,
+            context,
+            "🎉 You have already completed your holiday climb and earned your holiday points! "
+            "(Holiday climb points can only be awarded once per climber.)",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    if status == "pending":
+        await _render_screen(
+            update,
+            context,
+            "⏳ You already have a pending holiday climb submission awaiting admin review.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+
+    pts = store.get_holiday_climb_points()
+    await _render_screen(
+        update,
+        context,
+        f"🏖️ Holiday Mode Climb Submission (+{pts} points)\n\n"
+        "Send either a video or a picture (photo) as proof that you climbed during the holidays "
+        "(no matter what route or wall you climbed), or /cancel:",
+        reply_markup=_nav_markup(cancel_cb="subholiday:cancel"),
+    )
+    return SUBMIT_HOLIDAY_PROOF
+
+
+async def submit_holiday_cancel_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Cancel holiday climb submission via inline Cancel button."""
+    _clear_conversation_data(context)
+    if update.callback_query:
+        await update.callback_query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
+    return ConversationHandler.END
+
+
+async def receive_holiday_proof(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Receive video or photo proof for a holiday climb, save it, and notify admins."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    message = update.effective_message
+    proof_info = _extract_holiday_proof_info(message)
+    if not proof_info:
+        await _render_screen(
+            update,
+            context,
+            "Please send a video or a picture (photo) proving you climbed during the holidays, or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="subholiday:cancel"),
+        )
+        return SUBMIT_HOLIDAY_PROOF
+
+    file_id, media_type = proof_info
+    store = _store(context)
+    user_id = update.effective_user.id
+    try:
+        sub_id = store.create_holiday_submission(user_id, file_id, media_type=media_type)
+    except ValueError as exc:
+        err = str(exc)
+        if err == "already_approved":
+            msg = "You have already received your holiday climbing points (can only be earned once per climber)."
+        elif err == "already_pending":
+            msg = "You already have a pending holiday climb submission."
+        else:
+            msg = "Holiday Mode is no longer active."
+        await _render_screen(update, context, msg, reply_markup=_menu_button_markup())
+        return ConversationHandler.END
+
+    pts = store.get_holiday_climb_points()
+    _log_action(
+        update,
+        context,
+        "submit_holiday",
+        target_type="holiday_submission",
+        target_id=sub_id,
+        details=f"Holiday climb proof #{sub_id} ({media_type})",
+    )
+    await _render_screen(
+        update,
+        context,
+        f"🏖️ Holiday climb proof submitted (#{sub_id}). An admin will review your submission!",
+        reply_markup=_menu_button_markup(),
+        track=False,
+    )
+
+    student_row = store.get_student(user_id)
+    student_name = (
+        str(student_row["full_name"])
+        if student_row
+        else (update.effective_user.full_name or "Student")
+    )
+    for admin_id in sorted(_admin_ids()):
+        try:
+            sent_info = await _send_holiday_submission_to_admin(
+                bot=context.bot,
+                admin_id=admin_id,
+                submission_id=sub_id,
+                student_name=student_name,
+                student_id=user_id,
+                points=pts,
+                file_id=file_id,
+                media_type=media_type,
+                status="pending",
+            )
+            if sent_info is not None:
+                msg_id, is_caption = sent_info
+                store.record_admin_holiday_review_message(sub_id, admin_id, msg_id, is_caption)
+        except Exception:
+            LOGGER.warning("Could not send holiday proof preview to admin %s", admin_id)
+
+    return ConversationHandler.END
+
+
+async def perform_withdraw_holiday(
+    bot: Bot, store: LeagueStore, user_id: int
+) -> tuple[bool, str]:
+    withdrawn = store.withdraw_pending_holiday_submission(user_id)
+    if withdrawn is None:
+        return False, "You have no pending holiday climb submission."
+    for row in withdrawn["admin_messages"]:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=int(row["chat_id"]),
+                message_id=int(row["message_id"]),
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+    return True, f"Withdrew pending holiday climb submission #{withdrawn['id']}."
+
+
+async def withdraw_holiday_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Withdraw a student's own pending holiday climb submission via /withdrawholiday."""
+    if not update.effective_user or not update.effective_message:
+        return
+    store = _store(context)
+    user_id = update.effective_user.id
+    if not store.is_registered(user_id):
+        await _render_screen(
+            update,
+            context,
+            "Please register first with /register.",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+    ok, msg = await perform_withdraw_holiday(context.bot, store, user_id)
+    if ok:
+        _log_action(
+            update,
+            context,
+            "withdraw_holiday",
+            target_type="holiday_submission",
+            details=msg,
+        )
+    await _render_screen(
+        update, context, msg, reply_markup=_menu_button_markup(), track=not ok
+    )
+
+
+async def _sync_admin_holiday_review_cards(
+    bot: Bot,
+    store: LeagueStore,
+    submission: sqlite3.Row,
+    decision_label: str,
+    *,
+    exclude_chat_id: Optional[int] = None,
+    exclude_message_id: Optional[int] = None,
+) -> None:
+    sub_id = int(submission["id"])
+    rows = store.get_admin_holiday_review_messages(sub_id)
+    if not rows:
+        return
+    pts = (
+        int(submission["awarded_points"])
+        if submission["awarded_points"] is not None
+        else store.get_holiday_climb_points()
+    )
+    base_caption = _format_holiday_submission_caption(
+        submission_id=sub_id,
+        student_name=str(submission["full_name"]),
+        student_id=int(submission["telegram_id"]),
+        points=pts,
+        status="pending",
+    )
+    updated_text = f"{base_caption}\n\nDecision: {decision_label}"
+    for row in rows:
+        chat_id = int(row["chat_id"])
+        message_id = int(row["message_id"])
+        if chat_id == exclude_chat_id and message_id == exclude_message_id:
+            continue
+        try:
+            if row["is_caption"]:
+                await bot.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=updated_text,
+                    reply_markup=None,
+                )
+            else:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=updated_text,
+                    reply_markup=None,
+                )
+        except Exception:
+            LOGGER.debug("Could not sync admin holiday review card %s/%s", chat_id, message_id)
+    store.delete_admin_holiday_review_messages(sub_id)
+
+
+async def _finalize_holiday_submission_review(
+    bot: Bot,
+    store: LeagueStore,
+    submission: sqlite3.Row,
+    *,
+    status: str,
+    decision_label: str,
+    rejection_reason: Optional[str] = None,
+    card_query: Any = None,
+    card_info: Optional[tuple[Optional[int], Optional[int], bool, str]] = None,
+    reviewer_reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    sub_id = int(submission["id"])
+    exclude_chat_id: Optional[int] = None
+    exclude_message_id: Optional[int] = None
+
+    if card_query is not None:
+        await _edit_review_card_decision(
+            card_query, sub_id, decision_label, reply_markup=reviewer_reply_markup
+        )
+        c_id = getattr(getattr(card_query.message, "chat", None), "id", None)
+        m_id = getattr(card_query.message, "message_id", None)
+        exclude_chat_id = c_id if isinstance(c_id, int) else None
+        exclude_message_id = m_id if isinstance(m_id, int) else None
+    elif card_info is not None:
+        c_chat, c_msg, is_caption, base_text = card_info
+        await _apply_card_update_from_user_data(
+            bot, c_chat, c_msg, is_caption, base_text, decision_label
+        )
+        exclude_chat_id = c_chat if isinstance(c_chat, int) else None
+        exclude_message_id = c_msg if isinstance(c_msg, int) else None
+
+    await _sync_admin_holiday_review_cards(
+        bot,
+        store,
+        submission,
+        decision_label,
+        exclude_chat_id=exclude_chat_id,
+        exclude_message_id=exclude_message_id,
+    )
+
+    student_id = int(submission["telegram_id"])
+    pts = (
+        int(submission["awarded_points"])
+        if submission["awarded_points"] is not None
+        else store.get_holiday_climb_points()
+    )
+    if status == "approved":
+        msg = f"🏖️🎉 Great job! Your holiday climb submission was approved (+{pts} points)!"
+    elif rejection_reason:
+        msg = (
+            f"❌ Your holiday climb submission was rejected.\n"
+            f"Reason: {rejection_reason}\n"
+            "You can submit a new holiday photo or video with /submitholiday."
+        )
+    else:
+        msg = (
+            "❌ Your holiday climb submission was rejected. "
+            "You can submit a new holiday photo or video with /submitholiday."
+        )
+    try:
+        await bot.send_message(
+            chat_id=student_id, text=msg, reply_markup=_menu_button_markup()
+        )
+    except Exception:
+        LOGGER.warning("Failed to notify student %s about holiday submission review", student_id)
+
+
+async def review_holiday_cmd(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Approve or reject a holiday submission via /approveholiday <id> or /rejectholiday <id> [reason]."""
+    if not update.effective_user or not update.effective_message:
+        return
+    if not _is_admin(update):
+        await _render_screen(
+            update, context, "Admin access required.", reply_markup=_menu_button_markup()
+        )
+        return
+    is_approve = (update.effective_message.text or "").split()[0].lower().startswith("/approve")
+    sub_id = _parse_positive_int(context.args[0], strip_hash=True) if context.args else None
+    if sub_id is None or (is_approve and len(context.args) != 1):
+        await _render_screen(
+            update,
+            context,
+            "Usage: /approveholiday <id> or /rejectholiday <id> [reason]",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+    status = "approved" if is_approve else "rejected"
+    reason = (
+        " ".join(context.args[1:]).strip()
+        if (not is_approve and len(context.args) > 1)
+        else None
+    )
+    store = _store(context)
+    reviewed = store.review_holiday_submission(
+        sub_id, status, reviewer_id=update.effective_user.id, rejection_reason=reason
+    )
+    if not reviewed:
+        await _render_screen(
+            update,
+            context,
+            "Holiday submission not found or already reviewed.",
+            reply_markup=_menu_button_markup(),
+        )
+        return
+    _log_action(
+        update,
+        context,
+        "approve_holiday_submission" if is_approve else "reject_holiday_submission",
+        target_type="holiday_submission",
+        target_id=sub_id,
+        details=f"Holiday submission #{sub_id} ({reviewed['full_name']}) {status}"
+        + (f" ({reason})" if reason else ""),
+    )
+    await _render_screen(
+        update,
+        context,
+        f"Holiday submission #{sub_id} {status}.",
+        reply_markup=_menu_button_markup(),
+        track=False,
+    )
+    admin_display = update.effective_user.first_name or "Admin"
+    decision_text = "APPROVED ✅" if is_approve else "REJECTED ❌"
+    if reason:
+        decision_text += f" ({reason})"
+    await _finalize_holiday_submission_review(
+        context.bot,
+        store,
+        reviewed,
+        status=status,
+        decision_label=f"{decision_text} by {admin_display}",
+        rejection_reason=reason,
+    )
+
+
+async def holiday_review_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle one-click approve and reject inline buttons on holiday submission review cards."""
+    query = update.callback_query
+    if not query or not update.effective_user:
+        return
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "hreview":
+        await query.answer("Invalid review action.", show_alert=True)
+        return
+    action, sub_id_str = parts[1], parts[2]
+    sub_id = _parse_positive_int(sub_id_str)
+    if action not in {"approve", "reject", "reject_now", "back"} or sub_id is None:
+        await query.answer("Invalid review action.", show_alert=True)
+        return
+
+    store = _store(context)
+    sub = store.get_holiday_submission(sub_id)
+    if not sub or str(sub["status"]) != "pending":
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.answer("This holiday submission was already reviewed.", show_alert=True)
+        return
+
+    if action == "back":
+        await query.answer()
+        try:
+            await query.edit_message_reply_markup(
+                reply_markup=_holiday_review_keyboard(sub_id)
+            )
+        except Exception:
+            pass
+        return
+
+    if action == "reject":
+        await query.answer("Choose whether to add a rejection reason.")
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Add Reason ✏️", callback_data=f"hreview:reject_reason:{sub_id}"
+                    ),
+                    InlineKeyboardButton(
+                        "Reject Without Reason ❌",
+                        callback_data=f"hreview:reject_now:{sub_id}",
+                    ),
+                ],
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"hreview:back:{sub_id}")],
+            ]
+        )
+        try:
+            await query.edit_message_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        return
+
+    status = "approved" if action == "approve" else "rejected"
+    reviewed = store.review_holiday_submission(
+        sub_id, status, reviewer_id=update.effective_user.id
+    )
+    if not reviewed:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.answer("This holiday submission was already reviewed.", show_alert=True)
+        return
+
+    _log_action(
+        update,
+        context,
+        "approve_holiday_submission" if action == "approve" else "reject_holiday_submission",
+        target_type="holiday_submission",
+        target_id=sub_id,
+        details=f"Holiday submission #{sub_id} ({reviewed['full_name']}) {status}",
+    )
+    await query.answer(f"Holiday submission #{sub_id} {status}.")
+    admin_display = update.effective_user.first_name or "Admin"
+    decision_text = "APPROVED ✅" if action == "approve" else "REJECTED ❌"
+    await _finalize_holiday_submission_review(
+        context.bot,
+        store,
+        reviewed,
+        status=status,
+        decision_label=f"{decision_text} by {admin_display}",
+        card_query=query,
+        reviewer_reply_markup=_post_review_nav_markup(store),
+    )
+
+
+async def holiday_review_prompt_entry_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Enter conversation state to collect a rejection reason for a holiday submission."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    if not _is_admin(update):
+        await query.answer("Admin access required.", show_alert=True)
+        return ConversationHandler.END
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "hreview" or parts[1] != "reject_reason":
+        await query.answer("Invalid review action.", show_alert=True)
+        return ConversationHandler.END
+    sub_id = _parse_positive_int(parts[2])
+    if sub_id is None:
+        await query.answer("Invalid submission ID.", show_alert=True)
+        return ConversationHandler.END
+
+    store = _store(context)
+    sub = store.get_holiday_submission(sub_id)
+    if not sub or str(sub["status"]) != "pending":
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await query.answer("This holiday submission was already reviewed.", show_alert=True)
+        return ConversationHandler.END
+
+    _clear_conversation_data(context)
+    context.user_data["holiday_review_submission_id"] = sub_id
+    if query.message:
+        chat_obj = getattr(query.message, "chat", None)
+        context.user_data["holiday_review_card_chat_id"] = getattr(chat_obj, "id", None)
+        context.user_data["holiday_review_card_message_id"] = getattr(
+            query.message, "message_id", None
+        )
+        is_cap = getattr(query.message, "caption", None) is not None
+        context.user_data["holiday_review_card_is_caption"] = is_cap
+        context.user_data["holiday_review_card_base_text"] = (
+            query.message.caption if is_cap else getattr(query.message, "text", "")
+        ) or ""
+
+    await query.answer()
+    if query.message:
+        await _render_screen(
+            update,
+            context,
+            f"✏️ Send the rejection reason for Holiday Submission #{sub_id} (or /cancel):",
+            reply_markup=_nav_markup(cancel_cb="hreview:cancel_reason"),
+            track=True,
+            delete_previous=False,
+            force_new=True,
+        )
+    return HOLIDAY_REVIEW_REJECT_REASON
+
+
+async def holiday_review_cancel_reason_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Cancel entering a holiday submission rejection reason via inline Cancel button."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    _clear_conversation_data(context)
+    await query.answer("Cancelled.")
+    await _render_screen(
+        update, context, "Cancelled.", reply_markup=_menu_button_markup()
+    )
+    return ConversationHandler.END
+
+
+async def holiday_review_reject_reason_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    """Reject the holiday submission with the typed reason and sync all review cards."""
+    if not update.effective_user or not update.effective_message:
+        return ConversationHandler.END
+    reason = _sanitize_single_line(update.effective_message.text or "")
+    if not reason:
+        await _render_screen(
+            update,
+            context,
+            "Please enter a non-empty rejection reason, or /cancel.",
+            reply_markup=_nav_markup(cancel_cb="hreview:cancel_reason"),
+        )
+        return HOLIDAY_REVIEW_REJECT_REASON
+
+    sub_id = context.user_data.get("holiday_review_submission_id")
+    card_info = (
+        context.user_data.get("holiday_review_card_chat_id"),
+        context.user_data.get("holiday_review_card_message_id"),
+        bool(context.user_data.get("holiday_review_card_is_caption", True)),
+        str(context.user_data.get("holiday_review_card_base_text") or ""),
+    )
+    _clear_conversation_data(context)
+
+    if sub_id is None:
+        await _render_screen(
+            update,
+            context,
+            "Review session expired.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+
+    store = _store(context)
+    reviewed = store.review_holiday_submission(
+        int(sub_id),
+        "rejected",
+        reviewer_id=update.effective_user.id,
+        rejection_reason=reason,
+    )
+    if not reviewed:
+        await _render_screen(
+            update,
+            context,
+            "Holiday submission not found or already reviewed.",
+            reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+
+    _log_action(
+        update,
+        context,
+        "reject_holiday_submission",
+        target_type="holiday_submission",
+        target_id=int(sub_id),
+        details=f"Holiday submission #{sub_id} ({reviewed['full_name']}) rejected: {reason}",
+    )
+    await _render_screen(
+        update,
+        context,
+        f"Holiday submission #{sub_id} rejected (Reason: {reason}).",
+        reply_markup=_post_review_nav_markup(store),
+        track=False,
+    )
+    admin_display = update.effective_user.first_name or "Admin"
+    await _finalize_holiday_submission_review(
+        context.bot,
+        store,
+        reviewed,
+        status="rejected",
+        decision_label=f"REJECTED ❌ ({reason}) by {admin_display}",
+        rejection_reason=reason,
+        card_info=card_info,
+    )
+    return ConversationHandler.END
+

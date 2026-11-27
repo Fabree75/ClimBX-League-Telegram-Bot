@@ -1675,6 +1675,26 @@ async def _validate_and_prepare_challenge_submission(
     update: Update, user_id: int, context: ContextTypes.DEFAULT_TYPE, challenge_id: int
 ) -> int:
     store = _store(context)
+    if store.is_holiday_mode():
+        await _render_screen(
+            update,
+            context,
+            "🏖️ Holiday Mode is currently active! Normal challenge submissions and bonuses are temporarily paused.\n\n"
+            "Instead, you can submit a video or picture proving you climbed during the holidays (use /submitholiday or tap 🏖️ Submit Holiday Climb below)!",
+            reply_markup=_with_menu_button(
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "🏖️ Submit Holiday Climb",
+                                callback_data="gui:cmd:submitholiday",
+                            )
+                        ]
+                    ]
+                )
+            ),
+        )
+        return ConversationHandler.END
     chal = store.get_challenge(challenge_id)
     if chal is None or not chal.active:
         await _render_screen(
@@ -1722,6 +1742,26 @@ async def prompt_open_challenges_for_submit(
             context,
             "Please register first with /register.",
             reply_markup=_menu_button_markup(),
+        )
+        return ConversationHandler.END
+    if store.is_holiday_mode():
+        await _render_screen(
+            update,
+            context,
+            "🏖️ Holiday Mode is currently active! Normal challenge submissions and bonuses are temporarily paused.\n\n"
+            "Instead, you can submit a video or picture proving you climbed during the holidays (use /submitholiday or tap 🏖️ Submit Holiday Climb below)!",
+            reply_markup=_with_menu_button(
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "🏖️ Submit Holiday Climb",
+                                callback_data="gui:cmd:submitholiday",
+                            )
+                        ]
+                    ]
+                )
+            ),
         )
         return ConversationHandler.END
 
@@ -2083,6 +2123,8 @@ async def _create_and_notify_challenge_submission(
             err_msg = "You have already completed this challenge."
         elif str(e) == "already_pending":
             err_msg = "You already have a pending submission for this challenge."
+        elif str(e) == "holiday_mode_active":
+            err_msg = "🏖️ Holiday Mode is currently active! Normal challenge submissions are paused. Use /submitholiday instead."
         else:
             err_msg = "Unable to submit: challenge is no longer active."
         await _render_screen(
